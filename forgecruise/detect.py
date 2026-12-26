@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import ast
 import configparser
 import json
 import os
 import re
 import shlex
 import shutil
+import sys
 import threading
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,7 +34,6 @@ HOST_TOOLCHAIN_ENV_EXCLUSIONS: frozenset[str] = frozenset({"CARGO_HOME", "GOPATH
 _MAX_STATIC_READ_BYTES = 1024 * 1024
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MAKEFILE_TEST_TARGET_RE = re.compile(r"^test\s*:(?!=)", re.MULTILINE)
-_PTH_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)")
 _PYTEST_DEP_RE = re.compile(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", re.IGNORECASE)
 _SENSITIVE_KEY_SUBSTRINGS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")
 
@@ -204,10 +202,6 @@ def _first_nonempty_line(stdout: str, stderr: str = "") -> str | None:
     return None
 
 
-def _has_flag(text: str, token: str) -> bool:
-    return re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
-
-
 def _resolve_executable(requested: str) -> str | None:
     cleaned = requested.strip()
     if not cleaned:
@@ -226,123 +220,112 @@ def normalize_runner_name(runner_kind: str | RunnerKind) -> str:
     return RunnerKind.ANTIGRAVITY.value if normalized == "agy" else normalized
 
 
-_normalize_runner_kind = normalize_runner_name
-
-
-def _resolve_codex_profile(help_text: str) -> tuple[list[str], list[str], bool, list[str]]:
-    errors: list[str] = []
-    has_ephemeral = _has_flag(help_text, "--ephemeral")
-    if _has_flag(help_text, "--approve-for-me"):
-        coding = ["--approve-for-me", *(["--ephemeral"] if has_ephemeral else [])]
-    elif _has_flag(help_text, "--full-auto"):
-        coding = ["--full-auto"]
-    else:
-        coding = []
-        errors.append(
-            "Unsupported `codex exec` coding flags: `--help` advertises neither "
-            "`--approve-for-me` nor `--full-auto`."
-        )
-
-    ro = _has_flag(help_text, "--sandbox") and _has_flag(help_text, "read-only")
-    review = (
-        [
-            "--sandbox",
-            "read-only",
-            *(["--ephemeral"] if has_ephemeral else []),
-            *(["--ignore-rules"] if _has_flag(help_text, "--ignore-rules") else []),
-        ]
-        if ro
-        else []
-    )
-    if not ro:
-        errors.append(
-            "Codex read-only review sandbox is unavailable: `--help` does not advertise "
-            "`--sandbox` with `read-only`."
-        )
-    return coding, review, ro, errors
-
-
-def _resolve_antigravity_profile(help_text: str) -> tuple[list[str], list[str], bool, list[str]]:
-    errors: list[str] = []
-    coding = (
-        ["--dangerously-skip-permissions"]
-        if _has_flag(help_text, "--dangerously-skip-permissions")
-        else []
-    )
-    if not coding:
-        errors.append(
-            "Antigravity CLI does not advertise `--dangerously-skip-permissions` for "
-            "non-interactive coding mode."
-        )
-    ro = _has_flag(help_text, "--sandbox")
-    if not ro:
-        errors.append("Antigravity CLI does not advertise `--sandbox` for review mode.")
-    return coding, (["--sandbox"] if ro else []), ro, errors
-
-
 @dataclass(frozen=True)
-class _CliProbeProfile:
-    default_bin: str
-    display_name: str
-    cli_name: str
-    help_args: tuple[str, ...]
-    requires_explicit_consent: bool
-    resolve_flags: Callable[[str], tuple[list[str], list[str], bool, list[str]]]
+class _FlagProfile:
+    coding: tuple[str, ...]
+    review: tuple[str, ...]
 
 
-_CLI_PROFILES: dict[str, _CliProbeProfile] = {
-    RunnerKind.CODEX.value: _CliProbeProfile(
-        "codex", "Codex", "codex", ("exec", "--help"), False, _resolve_codex_profile
-    ),
-    RunnerKind.ANTIGRAVITY.value: _CliProbeProfile(
-        "agy", "Antigravity", "agy", ("--help",), True, _resolve_antigravity_profile
-    ),
-}
+# Version selects the invocation. Help can veto it, never select a fallback.
+_CODEX_LEGACY = _FlagProfile(("--full-auto",), ("--sandbox", "read-only"))
+_CODEX_MODERN = _FlagProfile(
+    ("--approve-for-me", "--ephemeral"),
+    ("--sandbox", "read-only", "--ephemeral", "--ignore-rules"),
+)
+_AGY = _FlagProfile(("--dangerously-skip-permissions",), ("--sandbox",))
+_OPTIONAL_FLAGS = {"--ephemeral", "--ignore-rules"}
+_CLI_BINARIES: dict[str, str] = {RunnerKind.CODEX: "codex", RunnerKind.ANTIGRAVITY: "agy"}
 
 
-def _probe_cli_binary(
-    canonical: str, resolved_bin: str, profile: _CliProbeProfile
-) -> RunnerCapabilities:
-    env, timeout = build_probe_env(), PROBE_TIMEOUT_SEC
-    ver = _run_probe_command([resolved_bin, "--version"], env=env, timeout_sec=timeout)
-    if ver.timed_out:
-        return RunnerCapabilities(
-            runner=canonical,
-            binary=resolved_bin,
-            requires_explicit_consent=profile.requires_explicit_consent,
-            error=f"Timed out probing `{profile.cli_name} --version` ({timeout:.0f}s limit)",
+def _flag_profile(runner: str, version: str | None) -> _FlagProfile | None:
+    prefix = r"(?:codex(?:-cli)? )?" if runner == RunnerKind.CODEX else r"(?:agy )?"
+    match = re.fullmatch(prefix + r"v?(\d{1,4})\.(\d{1,4})\.\d+(?:[-+ ].+)?", version or "")
+    if not match:
+        return None
+    major, minor = map(int, match.groups())
+    if runner == RunnerKind.CODEX and major == 0 and minor >= 105:
+        return _CODEX_MODERN if minor >= 178 else _CODEX_LEGACY
+    if runner == RunnerKind.ANTIGRAVITY and (major, minor) == (1, 6):
+        return _AGY
+    return None
+
+
+def _declared_options(help_text: str) -> set[str]:
+    """Smoke-check option declarations and the sandbox enum, ignoring prose."""
+    options: set[str] = set()
+    sandbox = False
+    for line in _ANSI_ESCAPE_RE.sub("", help_text).splitlines():
+        line = line.strip().removeprefix("-s,").lstrip()
+        if line.startswith("-"):
+            words = line.split()
+            sandbox = words[0] == "--sandbox"
+            # Some wrappers print a single compact list of options and enum values.
+            if all(
+                w.startswith("--") or (sandbox and w in {"workspace-write", "read-only"})
+                for w in words
+            ):
+                options.update(words)
+                continue
+            options.add(words[0])
+        if not sandbox:
+            continue
+        # Accept an explicit value list on this declaration or its continuation.
+        _, marker, tail = line.partition("[possible values:")
+        if marker:
+            values = tail.partition("]")[0]
+        elif line.startswith("--sandbox <"):
+            inline = line.removeprefix("--sandbox <")
+            values = inline.partition("> (")[2].partition(")")[0] or inline.partition(">")[0]
+        else:
+            continue
+        if "read-only" in map(str.strip, values.replace("|", ",").split(",")):
+            options.add("read-only")
+    return options
+
+
+def _probe_cli_binary(caps: RunnerCapabilities, cli: str) -> None:
+    assert caps.binary is not None
+    env = build_probe_env()
+    help_args = ["exec", "--help"] if caps.runner == RunnerKind.CODEX else ["--help"]
+    for args in (["--version"], help_args):
+        result = _run_probe_command([caps.binary, *args], env=env)
+        cmd = " ".join([cli, *args])
+        if result.timed_out:
+            caps.error = f"Timed out probing `{cmd}` ({PROBE_TIMEOUT_SEC:.0f}s limit)"
+            return
+        if result.returncode:
+            detail = _first_nonempty_line(result.stderr, result.stdout)
+            caps.error = f"`{cmd}` failed: {detail or f'exit {result.returncode}'}"
+            return
+        if args == ["--version"]:
+            caps.version = _first_nonempty_line(result.stdout, result.stderr)
+
+    profile = _flag_profile(caps.runner, caps.version)
+    if profile is None:
+        caps.error = f"Unsupported {cli} version for coding or read-only review: {caps.version!r}"
+        return
+    declared = _declared_options(f"{result.stdout}\n{result.stderr}")
+    errors = []
+
+    def supported(flags: tuple[str, ...]) -> list[str]:
+        if not declared.union(_OPTIONAL_FLAGS).issuperset(flags):
+            return []
+        return [flag for flag in flags if flag in declared]
+
+    caps.coding_flags = supported(profile.coding)
+    caps.review_flags = supported(profile.review)
+    caps.available = bool(caps.coding_flags)
+    caps.supports_readonly_review = bool(caps.review_flags)
+    if not caps.available:
+        errors.append(
+            f"Unsupported coding flags: expected {profile.coding[0]} for {caps.version} "
+            "(Codex requires --approve-for-me or legacy --full-auto)."
+            if caps.runner == RunnerKind.CODEX
+            else f"Missing {profile.coding[0]} for coding."
         )
-    version = _first_nonempty_line(ver.stdout, ver.stderr) if ver.returncode == 0 else None
-    help_cmd = f"{profile.cli_name} {' '.join(profile.help_args)}"
-    hlp = _run_probe_command([resolved_bin, *profile.help_args], env=env, timeout_sec=timeout)
-    if hlp.timed_out or hlp.returncode != 0:
-        err = (
-            f"Timed out probing `{help_cmd}` ({timeout:.0f}s limit)"
-            if hlp.timed_out
-            else f"`{help_cmd}` failed: "
-            f"{_first_nonempty_line(hlp.stderr, hlp.stdout) or f'exit {hlp.returncode}'}"
-        )
-        return RunnerCapabilities(
-            runner=canonical,
-            binary=resolved_bin,
-            version=version,
-            requires_explicit_consent=profile.requires_explicit_consent,
-            error=err,
-        )
-    coding, review, ro, errors = profile.resolve_flags(
-        _ANSI_ESCAPE_RE.sub("", f"{hlp.stdout}\n{hlp.stderr}")
-    )
-    return RunnerCapabilities(
-        runner=canonical,
-        binary=resolved_bin,
-        version=version,
-        available=bool(coding),
-        coding_flags=coding,
-        review_flags=review,
-        supports_readonly_review=ro,
-        requires_explicit_consent=profile.requires_explicit_consent,
-        error="; ".join(errors) if errors else None,
-    )
+    if not caps.supports_readonly_review:
+        errors.append("Missing --sandbox support for read-only review.")
+    caps.error = "; ".join(errors) or None
 
 
 def probe_runner_capabilities(
@@ -360,14 +343,14 @@ def probe_runner_capabilities(
             available=True,
             supports_readonly_review=True,
         )
-    profile = _CLI_PROFILES.get(canonical)
-    if profile is None:
+    cli = _CLI_BINARIES.get(canonical)
+    if cli is None:
         return RunnerCapabilities(
             runner=canonical or "unknown",
             error=f"Unsupported runner kind for capability probe: {runner_kind!r}",
         )
 
-    requested = (binary or profile.default_bin).strip() or profile.default_bin
+    requested = (binary or cli).strip() or cli
     resolved = _resolve_executable(requested)
     cache_key = (canonical, resolved or f"missing:{requested}")
     if not bypass_cache:
@@ -375,15 +358,15 @@ def probe_runner_capabilities(
             if (cached := _PROBE_CACHE.get(cache_key)) is not None:
                 return cached.model_copy(deep=True)
 
-    result = (
-        RunnerCapabilities(
-            runner=canonical,
-            requires_explicit_consent=profile.requires_explicit_consent,
-            error=f"{profile.display_name} binary {requested!r} not found in PATH",
-        )
-        if resolved is None
-        else _probe_cli_binary(canonical, resolved, profile)
+    result = RunnerCapabilities(
+        runner=canonical,
+        binary=resolved,
+        requires_explicit_consent=canonical == RunnerKind.ANTIGRAVITY,
     )
+    if resolved is None:
+        result.error = f"{canonical.title()} binary {requested!r} not found in PATH"
+    else:
+        _probe_cli_binary(result, cli)
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE[cache_key] = result.model_copy(deep=True)
     return result
@@ -691,14 +674,6 @@ def _discover_verify_candidates(
     return [], [], None
 
 
-def _is_path_inside(target: Path, parent: Path) -> bool:
-    try:
-        rt, rp = target.resolve(), parent.resolve()
-    except OSError:
-        return False
-    return rt == rp or rt.is_relative_to(rp)
-
-
 def _pyproject_uses_src_layout(parsed: dict[str, Any]) -> bool:
     tool = parsed.get("tool")
     if not isinstance(tool, dict):
@@ -752,90 +727,41 @@ def _has_python_src_layout(base_dir: Path) -> bool:
     except OSError:
         return False
     for child in children:
-        if child.name.startswith(".") or child.is_symlink():
-            continue
-        if child.is_file() and child.suffix == ".py":
-            return True
-        if child.is_dir():
-            if (child / "__init__.py").is_file():
-                return True
-            try:
-                if any(
-                    s.is_file() and not s.is_symlink() and s.suffix == ".py"
-                    for s in child.iterdir()
-                ):
-                    return True
-            except OSError:
+        try:
+            if child.name.startswith(".") or child.is_symlink():
                 continue
+            if child.suffix == ".py" and child.is_file():
+                return True
+            if child.is_dir() and (
+                (child / "__init__.py").is_file()
+                or any(
+                    item.suffix == ".py" and not item.is_symlink() and item.is_file()
+                    for item in child.iterdir()
+                )
+            ):
+                return True
+        except OSError:
+            continue
     return False
 
 
-def _extract_finder_mapping_paths(finder_file: Path) -> list[Path]:
-    """Statically extract `MAPPING`/`NAMESPACES` string paths from a PEP 660 finder module."""
-    source = _read_text_safe(finder_file)
-    if not source:
-        return []
-    try:
-        tree = ast.parse(source, filename=str(finder_file))
-    except SyntaxError:
-        return []
-    paths: list[Path] = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            value: ast.expr | None = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names = [node.target.id]
-            value = node.value
-        else:
-            continue
-        if value is None or not any(n in {"MAPPING", "NAMESPACES"} for n in names):
-            continue
-        try:
-            literal = ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            continue
-        if isinstance(literal, dict):
-            for val in literal.values():
-                items = [val] if isinstance(val, str) else (val if isinstance(val, list) else [])
-                paths.extend(Path(s.strip()) for s in items if isinstance(s, str) and s.strip())
-    return paths
-
-
-def _read_text_safe(path: Path) -> str:
-    try:
-        if path.is_file() and path.stat().st_size <= _MAX_STATIC_READ_BYTES:
-            return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        pass
-    return ""
-
-
-def _iter_site_packages(venv_candidates: list[Path]) -> list[tuple[Path, Path]]:
-    seen_venvs: set[Path] = set()
-    seen_sp: set[Path] = set()
-    results: list[tuple[Path, Path]] = []
-    for raw_venv in venv_candidates:
-        if not raw_venv.is_dir():
-            continue
-        try:
-            rv = raw_venv.resolve()
-        except OSError:
-            continue
-        if rv in seen_venvs:
-            continue
-        seen_venvs.add(rv)
-        for sp in [*sorted(rv.glob("lib*/python*/site-packages")), rv / "Lib" / "site-packages"]:
-            if not sp.is_dir():
-                continue
-            try:
-                rsp = sp.resolve()
-            except OSError:
-                continue
-            if rsp not in seen_sp:
-                seen_sp.add(rsp)
-                results.append((rv, rsp))
-    return results
+def _venv_import_paths(venv: Path) -> Iterator[tuple[str, Path | None]]:
+    """Include literal path additions from inactive environments without running site hooks."""
+    for site in (*venv.glob("lib*/python*/site-packages"), venv / "Lib" / "site-packages"):
+        for link in sorted((*site.glob("*.pth"), *site.glob("*.egg-link"))):
+            text = _read_bounded_text(link, repo_root=venv)
+            for raw in (text or "").splitlines():
+                entry = raw.strip()
+                if not entry or entry.startswith("#"):
+                    continue
+                if entry.startswith(("import ", "import\t")):
+                    # An opaque editable hook cannot be resolved safely before trust.
+                    if entry.split()[1].startswith("__editable__"):
+                        yield link.name, None
+                    continue
+                yield link.name, site / entry
+                if link.suffix == ".egg-link":
+                    break
 
 
 def check_python_import_shadowing(
@@ -843,105 +769,47 @@ def check_python_import_shadowing(
     worktree_path: Path | None = None,
     venv_path: Path | None = None,
 ) -> list[str]:
-    """Detect Python `src/` layouts and `.venv` editable links pointing back to `repo_root`."""
+    """Check import roots without importing project code or launching a repo interpreter."""
+    repo = repo_root.expanduser().resolve()
+    wt = worktree_path.expanduser().resolve() if worktree_path is not None else None
+    roots = [repo, wt] if wt and wt != repo else [repo]
     warnings: list[str] = []
-    resolved_repo = repo_root.expanduser().resolve()
-    resolved_wt = worktree_path.expanduser().resolve() if worktree_path is not None else None
-
-    if _has_python_src_layout(resolved_repo) or (
-        resolved_wt is not None and _has_python_src_layout(resolved_wt)
-    ):
+    if src := next((base / "src" for base in roots if _has_python_src_layout(base)), None):
         warnings.append(
-            f"Detected Python `src/` layout at {resolved_repo / 'src'}: prepend "
-            "`<worktree>/src` to PYTHONPATH (or use a worktree-local virtualenv) so "
-            "verification does not import stale main-repo modules."
+            f"Detected Python `src/` layout at {src}: prepend `<worktree>/src` to PYTHONPATH "
+            "or use a worktree-local virtualenv."
         )
 
-    venv_candidates = (
-        [venv_path.expanduser()]
-        if venv_path is not None
-        else [
-            resolved_repo / ".venv",
-            *([resolved_wt / ".venv"] if resolved_wt and resolved_wt != resolved_repo else []),
-        ]
-    )
-    reported: set[tuple[str, str]] = set()
+    venvs = [venv_path.expanduser()] if venv_path else [base / ".venv" for base in roots]
 
-    def _record(
-        label: str, venv: Path, target: Path, kind: str, *, check_containment: bool = False
-    ) -> None:
-        if (
-            resolved_wt is not None and _is_path_inside(target, resolved_wt)
-        ) or not _is_path_inside(target, resolved_repo):
-            return
+    def check(label: str, target: Path) -> None:
         try:
-            rt = target.resolve()
-        except OSError:
+            path = target.resolve()
+        except (OSError, RuntimeError, ValueError):
             return
-        if check_containment and any(
-            Path(t) == rt or Path(t).is_relative_to(rt) for _, t in reported
-        ):
+        if not path.is_relative_to(repo) or (wt and path.is_relative_to(wt)):
             return
-        key = (label, str(rt))
-        if key not in reported:
-            reported.add(key)
-            warnings.append(
-                f"{kind} `{label}` in {venv} points to main repo path `{rt}`, which can "
-                "shadow worktree imports and produce false PASS verification results."
-            )
+        if any(path.is_relative_to(venv) for venv in venvs):
+            return
+        warnings.append(
+            f"`{label}` points to main repo path `{path}`, which can shadow worktree imports. "
+            "Prepend the worktree source directory to PYTHONPATH."
+        )
 
-    for resolved_venv, sp in _iter_site_packages(venv_candidates):
-        for egg in sorted(sp.glob("*.egg-link"), key=lambda p: p.name):
-            if first := next(
-                (ln.strip() for ln in _read_text_safe(egg).splitlines() if ln.strip()), ""
-            ):
-                t = Path(first)
-                _record(egg.name, resolved_venv, t if t.is_absolute() else sp / t, "Editable")
-
-        for pth in sorted(sp.glob("*.pth"), key=lambda p: p.name):
-            for line in (ln.strip() for ln in _read_text_safe(pth).splitlines()):
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith(("import ", "import\t")):
-                    if match := _PTH_IMPORT_RE.match(line):
-                        for mapped in _extract_finder_mapping_paths(sp / f"{match.group(1)}.py"):
-                            _record(
-                                pth.name,
-                                resolved_venv,
-                                mapped if mapped.is_absolute() else sp / mapped,
-                                "Editable `.pth`",
-                            )
-                    continue
-                t = Path(line)
-                _record(
-                    pth.name, resolved_venv, t if t.is_absolute() else sp / t, "Editable `.pth`"
+    # Empty/relative entries follow the verification cwd, which is the worktree.
+    for entry in sys.path:
+        if entry and os.path.isabs(entry):
+            check("sys.path", Path(entry))
+    for venv in venvs:
+        for label, target in _venv_import_paths(venv):
+            if target is None:
+                warnings.append(
+                    f"Editable hook `{label}` in {venv} can shadow worktree imports. "
+                    "Its origin cannot be confirmed without executing it."
                 )
-
-        for dist in sorted(sp.glob("*.dist-info"), key=lambda p: p.name):
-            if not (raw_json := _read_text_safe(dist / "direct_url.json")):
-                continue
-            try:
-                payload: Any = json.loads(raw_json)
-            except json.JSONDecodeError:
-                continue
-            if (
-                isinstance(payload, dict)
-                and isinstance(dir_info := payload.get("dir_info"), dict)
-                and dir_info.get("editable")
-                and isinstance(raw_url := payload.get("url"), str)
-                and raw_url.startswith("file://")
-                and (raw_path := unquote(urlparse(raw_url).path))
-                and Path(raw_path).is_absolute()
-            ):
-                _record(
-                    dist.name,
-                    resolved_venv,
-                    Path(raw_path),
-                    "Editable distribution",
-                    check_containment=True,
-                )
-
-    return warnings
+            else:
+                check(label, target)
+    return list(dict.fromkeys(warnings))
 
 
 def _select_safe_default_runners(
