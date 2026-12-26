@@ -2240,38 +2240,6 @@ class ReviewOrchestrator:
                 deduped.append(finding)
         return deduped
 
-    def _run_readonly_review_call(
-        self,
-        runner: AgentRunner,
-        request: ReviewRequest,
-        *,
-        worktree_path: Path,
-        round_num: int,
-        label: str,
-        stop_event: threading.Event | None = None,
-    ) -> ReviewResult:
-        """Invoke a read-only review call with worktree snapshot immutability verification."""
-        before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        call_exc: Exception | None = None
-        result: ReviewResult | None = None
-        try:
-            result = self._invoke_review(runner, request, stop_event=stop_event)
-        except Exception as exc:
-            call_exc = exc
-
-        after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        assert_readonly_worktree_unchanged(
-            before_snapshot,
-            after_snapshot,
-            label=label,
-            round_num=round_num,
-            cause=call_exc,
-        )
-        if call_exc is not None:
-            raise call_exc
-        assert result is not None
-        return result
-
     def _resolve_pinned_manifest(
         self,
         *,

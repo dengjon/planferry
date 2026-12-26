@@ -1051,3 +1051,117 @@ def test_delta_attack_and_incremental_skeptic_causal_attribution_calibration(
             assert verdict_props == {"finding_id", "confirmed", "adjusted_severity", "rationale"}
     finally:
         sandbox.cleanup_worktree(wt_path)
+
+
+def test_run_review_worktree_legacy_mode_forwarding_without_stale_shard_field(
+    tmp_path: Path,
+) -> None:
+    """`run_review_worktree` forwards legacy modes without injecting `shard_large_diffs`."""
+    from types import SimpleNamespace
+
+    from forgecruise.engine._controls import run_review_worktree
+    from forgecruise.models import PathBoundaryCheck
+
+    base_sha = "1" * 40
+    head_sha = "2" * 40
+    prev_sha = "3" * 40
+    spec = _sample_spec()
+    captured: list[dict[str, object]] = []
+
+    class _StubSandbox:
+        def resolve_base_sha(self, _wt: Path, _target: str) -> str:
+            return base_sha
+
+        def get_head_sha(self, _wt: Path) -> str:
+            return head_sha
+
+        def get_diff(self, _wt: Path, _base: str) -> str:
+            return "diff --git a/app/service.py b/app/service.py\n"
+
+        def check_path_boundaries(
+            self, _wt: Path, _base: str, _spec: SpecContract
+        ) -> PathBoundaryCheck:
+            return PathBoundaryCheck(passed=True, changed_files=["app/service.py"])
+
+    class _StubConvergence:
+        def run_convergent_review(self, **kwargs: object) -> ReviewResult:
+            captured.append(kwargs)
+            return ReviewResult(summary="clean", findings=[])
+
+    def _make_runtime(scope: ReviewScopePolicy) -> SimpleNamespace:
+        return SimpleNamespace(
+            sandbox=_StubSandbox(),
+            config=SimpleNamespace(review_policy=ReviewPolicyConfig(scope_policy=scope)),
+        )
+
+    # 1. FULL forces ReviewScopePolicy.FULL and forwards ReviewMode.FULL cleanly
+    run_review_worktree(
+        _make_runtime(ReviewScopePolicy.FROZEN_DELTA),  # type: ignore[arg-type]
+        _StubConvergence(),  # type: ignore[arg-type]
+        spec,
+        tmp_path,
+        round_num=2,
+        prev_head_sha=prev_sha,
+        review_mode=ReviewMode.FULL,
+    )
+    full_call = captured[-1]
+    full_pol = full_call["policy"]
+    assert isinstance(full_pol, ReviewPolicyConfig)
+    assert full_pol.scope_policy == ReviewScopePolicy.FULL
+    assert full_call["review_mode"] == ReviewMode.FULL
+    assert full_call["round_num"] == 2
+    assert not hasattr(full_pol, "shard_large_diffs")
+    assert "shard_large_diffs" not in full_pol.__dict__
+    assert "shard_large_diffs" not in full_pol.model_dump()
+
+    # 2. DELTA_VERIFY sets FROZEN_DELTA and promotes round 0 -> 1 when prev_head_sha is set
+    run_review_worktree(
+        _make_runtime(ReviewScopePolicy.FULL),  # type: ignore[arg-type]
+        _StubConvergence(),  # type: ignore[arg-type]
+        spec,
+        tmp_path,
+        round_num=0,
+        prev_head_sha=prev_sha,
+        review_mode=ReviewMode.DELTA_VERIFY,
+    )
+    delta_call = captured[-1]
+    delta_pol = delta_call["policy"]
+    assert isinstance(delta_pol, ReviewPolicyConfig)
+    assert delta_pol.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    assert delta_call["review_mode"] == ReviewMode.DELTA_VERIFY
+    assert delta_call["round_num"] == 1
+    assert not hasattr(delta_pol, "shard_large_diffs")
+    assert "shard_large_diffs" not in delta_pol.__dict__
+    assert "shard_large_diffs" not in delta_pol.model_dump()
+
+    # Without prev_head_sha, DELTA_VERIFY keeps round_num=0
+    run_review_worktree(
+        _make_runtime(ReviewScopePolicy.FULL),  # type: ignore[arg-type]
+        _StubConvergence(),  # type: ignore[arg-type]
+        spec,
+        tmp_path,
+        round_num=0,
+        prev_head_sha=None,
+        review_mode=ReviewMode.DELTA_VERIFY,
+    )
+    assert captured[-1]["round_num"] == 0
+    assert captured[-1]["review_mode"] == ReviewMode.DELTA_VERIFY
+
+    # 3. Legacy SHARD input is forwarded without mutating policy or injecting shard_large_diffs
+    run_review_worktree(
+        _make_runtime(ReviewScopePolicy.FROZEN_DELTA),  # type: ignore[arg-type]
+        _StubConvergence(),  # type: ignore[arg-type]
+        spec,
+        tmp_path,
+        round_num=0,
+        review_mode=ReviewMode.SHARD,
+    )
+    shard_call = captured[-1]
+    shard_pol = shard_call["policy"]
+    assert isinstance(shard_pol, ReviewPolicyConfig)
+    assert shard_pol.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    assert shard_call["review_mode"] == ReviewMode.SHARD
+    assert shard_call["round_num"] == 0
+    assert not hasattr(shard_pol, "shard_large_diffs")
+    assert "shard_large_diffs" not in shard_pol.__dict__
+    assert "shard_large_diffs" not in shard_pol.model_dump()

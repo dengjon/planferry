@@ -95,15 +95,11 @@ def run_review_worktree(
     pol = runtime.config.review_policy
     eff_round = round_num
     if review_mode == ReviewMode.FULL:
-        pol = pol.model_copy(
-            update={"scope_policy": ReviewScopePolicy.FULL, "shard_large_diffs": False}
-        )
+        pol = pol.model_copy(update={"scope_policy": ReviewScopePolicy.FULL})
     elif review_mode == ReviewMode.DELTA_VERIFY:
         pol = pol.model_copy(update={"scope_policy": ReviewScopePolicy.FROZEN_DELTA})
         if prev_head_sha is not None and eff_round < 1:
             eff_round = 1
-    elif review_mode == ReviewMode.SHARD:
-        pol = pol.model_copy(update={"shard_large_diffs": True})
     return convergence.run_convergent_review(
         run_id=run_id or f"review-{uuid4().hex[:8]}",
         spec=spec,
