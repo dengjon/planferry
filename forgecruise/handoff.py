@@ -1493,9 +1493,6 @@ class ControlPlaneSyncer:
         proc = self._run_git(["remote", "get-url", self.remote_name], check=False)
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
-    def _has_remote(self) -> bool:
-        return self.has_remote()
-
     def _current_branch(self) -> str | None:
         proc = self._run_git(["symbolic-ref", "--short", "HEAD"], check=False)
         if proc.returncode != 0:
@@ -1563,7 +1560,7 @@ class ControlPlaneSyncer:
         current_branch = self._current_branch()
         target_branch = (branch.strip() if branch and branch.strip() else None) or self.branch
 
-        if not self._has_remote():
+        if not self.has_remote():
             return ControlPlaneSyncResult(
                 status="skipped_no_remote",
                 branch=target_branch or current_branch,
@@ -1993,7 +1990,7 @@ class ControlPlaneSyncer:
                 if message and message.strip()
                 else f"chore(specs): archive {clean_id}"
             )
-            if not self._has_remote():
+            if not self.has_remote():
                 local_store = FilesystemSpecStore(effective_specs_root, repo_root=self.control_root)
                 local_spec = local_store.get_spec(clean_id)
                 if not local_spec.archived:
@@ -2039,7 +2036,7 @@ class ControlPlaneSyncer:
         """Archive and push `spec_id` without ever mutating/rebasing a dirty live checkout."""
         with self._flock.acquire():
             clean_id = _validate_path_component(spec_id.upper(), field_name="spec_id")
-            has_remote = self._has_remote()
+            has_remote = self.has_remote()
             current_branch = self._current_branch()
             if self.branch is not None:
                 if current_branch is None:

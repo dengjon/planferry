@@ -43,7 +43,6 @@ from forgecruise.models import (
     ReviewScopePolicy,
     RunPhase,
     RunRecord,
-    RunReviewAuditState,
     SkepticExecutionSummary,
     SpecContract,
     StepKind,
@@ -877,20 +876,6 @@ def compute_final_audit_policy_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def is_final_audit_eligible(
-    runtime: EngineRuntime,
-    *,
-    spec: SpecContract,
-    audit_state: RunReviewAuditState,
-    stage: str = "converge",
-    council_plan: CouncilExecutionPlan | None = None,
-    review_runner: AgentRunner | None = None,
-) -> bool:
-    """Retired: `FINAL_BLOCKER_AUDIT` is no longer scheduled."""
-    _ = (runtime, spec, audit_state, stage, council_plan, review_runner)
-    return False
-
-
 def can_skip_initial_local_checks(
     runtime: EngineRuntime,
     *,
@@ -932,13 +917,7 @@ def can_skip_initial_local_checks(
             and eff_plan.is_blocking
             and has_verified_unified_evidence
         )
-    return not is_final_audit_eligible(
-        runtime,
-        spec=spec,
-        audit_state=audit_state,
-        stage=stage,
-        council_plan=eff_plan,
-    )
+    return True
 
 
 def evaluate_pre_round_audit_guard(
