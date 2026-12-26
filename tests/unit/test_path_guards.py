@@ -2118,20 +2118,23 @@ def test_probe_merge_tree_nul_hook_disabled_clean_conflict_and_error(
     "reject_case",
     [
         "binary_nul",
+        "binary_utf8_ours_vs_binary_theirs",
+        "binary_utf8_ours_vs_late_nul_theirs",
+        "binary_utf8_ours_vs_non_utf8_theirs",
         "symlink",
         "submodule",
-        "delete_modify",
-        "rename_single",
-        "rename_both",
-        "mode_change",
         "gitattributes_binary",
+        "gitattributes_unset_diff",
+        "gitattributes_unset_text",
+        "gitattributes_merge_binary",
+        "gitattributes_unset_merge",
         "gitattributes_lfs",
     ],
 )
-def test_begin_conflict_merge_rejects_non_3stage_text_conflicts(
+def test_begin_conflict_merge_rejects_unsafe_non_text_conflicts(
     temp_repo: Path, tmp_path: Path, reject_case: str
 ) -> None:
-    """Strict 3-stage same-path text-only check rejects and aborts all unsafe conflict kinds."""
+    """Unsafe binary/symlink/submodule/filter conflicts are rejected and cleanly aborted."""
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
     branch = f"fc/reject-{reject_case}"
 
@@ -2142,6 +2145,32 @@ def test_begin_conflict_merge_rejects_non_3stage_text_conflicts(
             base_files={"app/blob.dat": b"a\x00b\n"},
             ours_files={"app/blob.dat": b"a\x00ours\n"},
             theirs_files={"app/blob.dat": b"a\x00theirs\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_binary_theirs":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": "base text\n"},
+            ours_files={"app/blob.dat": "ours utf-8 text\n"},
+            theirs_files={"app/blob.dat": b"\x89PNG\r\n\x1a\n\x00theirs\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_late_nul_theirs":
+        # NUL past Git's 8000-byte binary sniff window still rejected via unmerged stage blobs.
+        padding = "line\n" * 2000
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": f"{padding}base\n"},
+            ours_files={"app/blob.dat": f"{padding}ours\n"},
+            theirs_files={"app/blob.dat": f"{padding}theirs\n".encode() + b"\x00tail\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_non_utf8_theirs":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": "base\n"},
+            ours_files={"app/blob.dat": "ours utf-8\n"},
+            theirs_files={"app/blob.dat": b"theirs \x80\xff latin\n"},
         )
     elif reject_case == "symlink":
         t_sha, h_sha = _seed_conflict_branches(
@@ -2192,62 +2221,43 @@ def test_begin_conflict_merge_rejects_non_3stage_text_conflicts(
                 r, "update-index", "--add", "--cacheinfo", f"160000,{s2},app/sub"
             ),
         )
-    elif reject_case == "delete_modify":
-        t_sha, h_sha = _seed_conflict_branches(
-            temp_repo,
-            branch_name=branch,
-            base_files={"app/delmod.py": "V = 1\n"},
-            ours_files={"app/delmod.py": "V = 2\n"},
-            extra_theirs_cmd=lambda r: _git_cmd(r, "rm", "app/delmod.py"),
-        )
-    elif reject_case == "rename_single":
-        t_sha, h_sha = _seed_conflict_branches(
-            temp_repo,
-            branch_name=branch,
-            base_files={"app/old_name.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n"},
-            ours_files={"app/old_name.py": "A = 1\nB = 2\nC = 30\nD = 4\nE = 5\n"},
-            extra_theirs_cmd=lambda r: (
-                _git_cmd(r, "mv", "app/old_name.py", "app/new_name.py"),
-                (r / "app" / "new_name.py").write_text(
-                    "A = 1\nB = 2\nC = 99\nD = 4\nE = 5\n", encoding="utf-8"
-                ),
-                _git_cmd(r, "add", "app/new_name.py"),
-            ),
-        )
-    elif reject_case == "rename_both":
-        t_sha, h_sha = _seed_conflict_branches(
-            temp_repo,
-            branch_name=branch,
-            base_files={"app/orig.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n"},
-            extra_ours_cmd=lambda r: (
-                _git_cmd(r, "mv", "app/orig.py", "app/renamed.py"),
-                (r / "app" / "renamed.py").write_text(
-                    "A = 1\nB = 2\nC = 10\nD = 4\nE = 5\n", encoding="utf-8"
-                ),
-                _git_cmd(r, "add", "app/renamed.py"),
-            ),
-            extra_theirs_cmd=lambda r: (
-                _git_cmd(r, "mv", "app/orig.py", "app/renamed.py"),
-                (r / "app" / "renamed.py").write_text(
-                    "A = 1\nB = 2\nC = 20\nD = 4\nE = 5\n", encoding="utf-8"
-                ),
-                _git_cmd(r, "add", "app/renamed.py"),
-            ),
-        )
-    elif reject_case == "mode_change":
-        t_sha, h_sha = _seed_conflict_branches(
-            temp_repo,
-            branch_name=branch,
-            base_files={"app/script.sh": "#!/bin/sh\necho base\n"},
-            ours_files={"app/script.sh": "#!/bin/sh\necho ours\n"},
-            theirs_files={"app/script.sh": "#!/bin/sh\necho theirs\n"},
-            extra_ours_cmd=lambda r: (r / "app" / "script.sh").chmod(0o755),
-        )
     elif reject_case == "gitattributes_binary":
         t_sha, h_sha = _seed_conflict_branches(
             temp_repo,
             branch_name=branch,
             base_files={".gitattributes": "app/attr.txt binary\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_diff":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -diff\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_text":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -text\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_merge_binary":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt merge=binary\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_merge":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -merge\n", "app/attr.txt": "base\n"},
             ours_files={"app/attr.txt": "ours\n"},
             theirs_files={"app/attr.txt": "theirs\n"},
         )
@@ -2344,46 +2354,58 @@ def test_conflict_controller_staging_t_to_w_boundary_markers_and_post_commit(
         assert res_custom.ok is False
         assert "conflict marker" in res_custom.reason.lower()
 
-        # 3. Editing non-conflict region or non-conflict file or creating untracked file is rejected
+        # 3. Untracked file outside allowed_paths routes to path_boundary_violation
         (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
-        (wt / "app" / "mod.py").write_text(
-            fixture_header + "VALUE = 3\n\nFOOTER = False\n", encoding="utf-8"
-        )
-        res_nonconf = sandbox.validate_and_stage_conflict_resolution(active, spec)
-        assert res_nonconf.ok is False
-        assert "non-conflict region" in res_nonconf.reason.lower()
-
         (wt / "app" / "mod.py").write_text(
             fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
         )
         (wt / "app" / "extra_untracked.py").write_text("X = 1\n", encoding="utf-8")
         res_untracked = sandbox.validate_and_stage_conflict_resolution(active, spec)
         assert res_untracked.ok is False
-        assert "untracked" in res_untracked.reason.lower()
-        (wt / "app" / "extra_untracked.py").unlink()
+        assert res_untracked.path_boundary_violation is True
+        assert res_untracked.boundary_check is not None
+        assert "app/extra_untracked.py" in res_untracked.boundary_check.outside_allowed
+        sandbox.abort_conflict_merge(active)
 
         # 4. Out-of-scope T -> W path routes to path_boundary_violation
+        start_oob = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start_oob.status == "conflict" and start_oob.active_merge is not None
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
+        )
+        (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
         narrow_spec = spec.model_copy(update={"allowed_paths": ["app/mod.py"]})
-        res_oob = sandbox.validate_and_stage_conflict_resolution(active, narrow_spec)
+        res_oob = sandbox.validate_and_stage_conflict_resolution(
+            start_oob.active_merge, narrow_spec
+        )
         assert res_oob.ok is False
         assert res_oob.path_boundary_violation is True
         assert res_oob.boundary_check is not None
         assert "app/custom.txt" in res_oob.boundary_check.outside_allowed
 
-        # Re-open fresh conflict merge and resolve cleanly (preserving pre-existing fixture!)
-        sandbox.abort_conflict_merge(active)
+        # Re-open fresh conflict merge and resolve cleanly, including top-of-file/non-conflict
+        # semantic edits AND updating a non-conflicting file within allowed_paths!
+        sandbox.abort_conflict_merge(start_oob.active_merge)
         start2 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
         assert start2.status == "conflict" and start2.active_merge is not None
         active2 = start2.active_merge
         (wt / "app" / "mod.py").write_text(
-            fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
+            "import os\n\n" + fixture_header + "VALUE = 3\n\nFOOTER = False\n", encoding="utf-8"
         )
         (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
-        res_ok = sandbox.validate_and_stage_conflict_resolution(active2, spec)
+        (wt / "app" / "untouched.py").write_text("KEEP = 2\n", encoding="utf-8")
+        expanded_spec = spec.model_copy(
+            update={"allowed_paths": ["app/mod.py", "app/custom.txt", "app/untouched.py"]}
+        )
+        res_ok = sandbox.validate_and_stage_conflict_resolution(active2, expanded_spec)
         assert res_ok.ok is True
         assert res_ok.tree_oid is not None
         assert res_ok.boundary_check is not None
-        assert res_ok.boundary_check.changed_files == ["app/custom.txt", "app/mod.py"]
+        assert res_ok.boundary_check.changed_files == [
+            "app/custom.txt",
+            "app/mod.py",
+            "app/untouched.py",
+        ]
 
         # 5. Commit 2-parent merge commit and verify tree == W and parents == (H, T)
         commit_res = sandbox.commit_conflict_merge(
@@ -2397,6 +2419,44 @@ def test_conflict_controller_staging_t_to_w_boundary_markers_and_post_commit(
         assert commit_res.head_sha is not None
         # Pre-existing fixture preserved verbatim
         assert "pre-existing fixture ours" in (wt / "app" / "mod.py").read_text(encoding="utf-8")
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_conflict_markers_allow_independent_heading_additions(temp_repo: Path) -> None:
+    """Automatic and manual merges can both inherit new RST title underlines."""
+    branch = "fc/FIX-058-headings"
+    base = "Welcome\n=======\n\nIntroduction\n\nBody\n\nConclusion\n"
+    ours = "Our API\n=======\n\n"
+    theirs = "\nNew API\n=======\n"
+    guide, manual = "docs/guide.rst", "docs/manual.rst"
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name=branch,
+        base_files={guide: base, manual: base},
+        ours_files={guide: ours + base, manual: ours + base.replace("Body", "Ours")},
+        theirs_files={guide: base + theirs, manual: base.replace("Body", "Theirs") + theirs},
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    spec = SpecContract(
+        id="FIX-058",
+        slug="headings",
+        title="Preserve both headings",
+        kind=SpecKind.FIX,
+        allowed_paths=["docs/"],
+    )
+    wt, _ = sandbox.checkout_existing_branch(spec.id, branch, "main")
+    try:
+        active = sandbox.begin_conflict_merge(wt, t_sha, h_sha).active_merge
+        assert active is not None and active.conflict_paths == (manual,)
+        assert (wt / guide).read_text() == ours + base + theirs
+        resolved = ours + base.replace("Body", "Both") + theirs
+        (wt / manual).write_text(resolved + "=======\n")
+        extra = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert not extra.ok and "conflict marker" in extra.reason and manual in extra.reason
+        (wt / manual).write_text(resolved)
+        stage = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert stage.ok, stage.reason
     finally:
         sandbox.cleanup_worktree(wt)
 
@@ -2597,6 +2657,7 @@ def test_abort_conflict_merge_recovers_after_runner_edits_automerged_and_tracked
         start1 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
         assert start1.status == "conflict" and start1.active_merge is not None
         (wt / "app" / "automerged.py").write_text("AUTO = 999\n", encoding="utf-8")
+        (wt / "app/new.py").write_text("NEW = True\n")
         assert sandbox.abort_conflict_merge(start1.active_merge) is True
         assert _git_cmd(wt, "status", "--porcelain") == ""
         assert (wt / "app" / "automerged.py").read_text(encoding="utf-8") == "AUTO = 0\n"
@@ -2610,10 +2671,26 @@ def test_abort_conflict_merge_recovers_after_runner_edits_automerged_and_tracked
         assert _git_cmd(wt, "status", "--porcelain") == ""
         assert (wt / "app" / "untouched.py").read_text(encoding="utf-8") == "KEEP = 0\n"
 
-        # 3. Clean re-entry succeeds immediately after abort recovery.
+        # 3. A pre-staging failure can leave new files and an escaping symlink.
+        ignored = wt / "__pycache__/keep.pyc"
+        ignored.parent.mkdir()
+        ignored.write_text("preserve")
         start3 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
         assert start3.status == "conflict" and start3.active_merge is not None
+        new_file = wt / "app/new/helper.py"
+        new_file.parent.mkdir()
+        new_file.write_text("NEW = True\n")
+        outside = temp_repo / "outside"
+        outside.write_text("external")
+        link = wt / "app/link"
+        link.symlink_to(outside)
         assert sandbox.abort_conflict_merge(start3.active_merge) is True
+        assert not link.is_symlink() and not new_file.exists()
+        assert outside.read_text() == "external"
+        assert ignored.read_text() == "preserve"
+        retry = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert retry.active_merge is not None
+        assert sandbox.abort_conflict_merge(retry.active_merge)
     finally:
         sandbox.cleanup_worktree(wt)
 

@@ -9,10 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
-from forgecruise.engine._conflict_resolve import (
-    begin_conflict_reentry_state,
-    dispatch_convergence_review,
-)
 from forgecruise.engine._convergence_ops import (
     AUTOFIX_ROUND_ARG_NAMES,
     ConvergenceConfig,
@@ -33,6 +29,7 @@ from forgecruise.engine._convergence_ops import (
 from forgecruise.engine._review_ops import (
     CoverageWarningTracker,
     evaluate_pre_round_audit_guard,
+    execute_review_step_for_cfg,
     run_convergent_review,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -83,7 +80,6 @@ class ConvergenceLoop:
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
         initial_prev_head_sha: str | None = None,
-        initial_last_verify_fp: str | None = None,
         initial_frozen_ledger: list[ReviewFinding] | None = None,
         conflict_reentry_full_and_delta: bool = False,
         pre_commit_hook: Any | None = None,
@@ -110,16 +106,14 @@ class ConvergenceLoop:
             prev_head_sha, frozen_ledger = resume_review_after_fast_verify(
                 self.runtime, run, cfg.stage, prev_head_sha, frozen_ledger
             )
+        if conflict_reentry_full_and_delta:
+            prev_head_sha = None
+            frozen_ledger = []
+            cfg = replace(cfg, full_review_round=round_num)
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
-        last_verify_fp, last_fast_verify_fp = initial_last_verify_fp, None
         skip_local, last_diff, first_iter = cfg.skip_initial_local_checks, "", True
-        reentry_state = (
-            begin_conflict_reentry_state(None, prev_head_sha)
-            if conflict_reentry_full_and_delta
-            else None
-        )
         skip_next_commit = False
         cov_warns = CoverageWarningTracker(self.runtime, spec.id, run.id, cfg.post_review_comments)
 
@@ -149,7 +143,7 @@ class ConvergenceLoop:
 
         def _resolve_conflict(conflict_pr: PullRequestInfo | None) -> bool:
             nonlocal run, base_sha, head_sha, current_pr, skip_local
-            nonlocal reentry_state, skip_next_commit, first_iter, cfg
+            nonlocal prev_head_sha, frozen_ledger, skip_next_commit, first_iter, cfg
             c_res = handle_convergence_conflict(
                 self.runtime,
                 spec=spec,
@@ -169,20 +163,14 @@ class ConvergenceLoop:
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
             current_pr, skip_local = None, False
-            reentry_state = begin_conflict_reentry_state(
-                reentry_state, prev_head_sha or c_res.previous_head_sha
-            )
+            prev_head_sha, frozen_ledger = None, []
             skip_next_commit, first_iter = True, False
-            cfg = build_post_conflict_convergence_cfg(cfg)
+            cfg = replace(build_post_conflict_convergence_cfg(cfg), full_review_round=round_num)
             return True
 
         while True:
             eval_spec, effective_spec_sha = _refresh_spec_sha(base_sha, head_sha)
-            review_baseline = (
-                reentry_state.delta_baseline_head_sha
-                if reentry_state and reentry_state.pending_delta
-                else prev_head_sha
-            )
+            review_baseline = prev_head_sha
             if not first_iter:
                 skip_local = False
 
@@ -201,8 +189,6 @@ class ConvergenceLoop:
                 initial_round=initial_round,
                 first_iter=first_iter,
                 skip_next_commit=skip_next_commit,
-                # Persist the oldest outstanding delta baseline in the Gate #2 event.
-                # Resume conservatively replays both passes on the newly approved tree.
                 prev_head_sha=review_baseline,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
@@ -246,7 +232,7 @@ class ConvergenceLoop:
 
             # 2.5 Opt-in Fast Deterministic Pre-Review Gate (short-circuits before PR_SYNC/REVIEW)
             prev_round_num = round_num
-            fv_status, run, round_num, last_fast_verify_fp = run_pre_review_fast_verify(
+            fv_status, run, round_num = run_pre_review_fast_verify(
                 self.runtime,
                 self.coding_executor,
                 spec=spec,
@@ -258,7 +244,6 @@ class ConvergenceLoop:
                 head_sha=head_sha,
                 round_num=round_num,
                 skip_local=skip_local,
-                last_fast_verify_fp=last_fast_verify_fp,
                 active_lessons=active_lessons,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
@@ -300,7 +285,7 @@ class ConvergenceLoop:
             if cfg.sync_pr and not cfg.sync_pr_after_local_checks and cfg.force_push:
                 cfg = replace(cfg, expected_remote_sha=head_sha)
 
-            # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)
+            # 4. Epistemically Isolated 0-Lessons Independent Review
             paused_audit, skip_local = evaluate_pre_round_audit_guard(
                 self.runtime,
                 spec=spec,
@@ -314,9 +299,14 @@ class ConvergenceLoop:
             if paused_audit is not None:
                 return _fail(paused_audit)
             if not skip_local and not cfg.skip_review:
-                rev = dispatch_convergence_review(
+                review_pr = (
+                    None
+                    if cfg.sync_pr_after_local_checks
+                    and (current_pr is None or current_pr.head_sha != head_sha)
+                    else current_pr
+                )
+                rev_status, run, blocking, prior_closed = execute_review_step_for_cfg(
                     self.runtime,
-                    reentry_state=reentry_state,
                     spec=spec,
                     eval_spec=eval_spec,
                     run=run,
@@ -329,20 +319,20 @@ class ConvergenceLoop:
                     cfg=cfg,
                     prev_head_sha=prev_head_sha,
                     frozen_ledger=frozen_ledger,
-                    current_pr=current_pr,
+                    current_pr=review_pr,
                     boundary_check=boundary,
                     stop_event=stop_event,
                     council_plan=council_plan,
                     coverage_warnings=cov_warns,
                 )
-                run, reentry_state, prev_head_sha = rev.run, rev.reentry_state, rev.prev_head_sha
-                if rev.status == "paused":
+                if rev_status == "paused":
                     return _fail(run)
-                blocking = frozen_ledger = rev.blocking
+                prev_head_sha = head_sha
+                frozen_ledger = blocking
                 round_counts.append(len(blocking))
                 round_fps.append({normalize_finding_fingerprint(f) for f in blocking})
-                round_prior_closed.append(rev.prior_closed)
-                if rev.status == "failed":
+                round_prior_closed.append(prior_closed)
+                if rev_status == "failed":
                     cont, run, round_num = handle_review_failure_and_autofix(
                         self.runtime,
                         self.coding_executor,
@@ -413,8 +403,8 @@ class ConvergenceLoop:
                 )
                 return outcome if ok else _fail(run)
 
-            # Verify / Remote CI failed -> stagnation, budget & Auto-Fix
-            ok, run, round_num, last_verify_fp = handle_verify_failure_and_autofix(
+            # Verify / Remote CI failed -> budget, zero-change guard & Auto-Fix
+            ok, run, round_num = handle_verify_failure_and_autofix(
                 self.runtime,
                 self.coding_executor,
                 spec=spec,
@@ -425,7 +415,6 @@ class ConvergenceLoop:
                 base_sha=base_sha,
                 round_num=round_num,
                 failure_log=failure_log,
-                last_verify_fp=last_verify_fp,
                 verify_cmd=cfg.verify_cmd,
                 zero_change_label="verification failure",
                 active_lessons=active_lessons,

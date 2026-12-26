@@ -10,7 +10,6 @@ from forgecruise.engine._conflict_resolve import (
     has_committed_conflict_resolution,
     resolve_merge_conflict,
 )
-from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
@@ -44,7 +43,6 @@ def land_or_gate_with_drift_autofix(
     no_force_push: bool = False,
 ) -> RunRecord:
     """Enforce Gate #4 or land via `MergeQueue.land()`, running bounded drift Auto-Fix if needed."""
-    last_drift_fp: str | None = None
     current_pr = pr
     no_force_push = no_force_push or has_committed_conflict_resolution(
         runtime, spec_id=spec.id, branch_name=run.branch_name
@@ -157,8 +155,6 @@ def land_or_gate_with_drift_autofix(
                 immutability_guard=immutability_guard,
                 initial_pr=None,
                 initial_round=round_num,
-                initial_prev_head_sha=res.previous_head_sha,
-                initial_last_verify_fp=last_drift_fp,
                 conflict_reentry_full_and_delta=True,
                 stop_event=stop_event,
             )
@@ -180,16 +176,6 @@ def land_or_gate_with_drift_autofix(
 
         drift_fail = land_out.drift_verify_failure
         run = land_out.run
-        fp = _normalize_verify_failure_fingerprint(drift_fail)
-        if fp and last_drift_fp is not None and fp == last_drift_fp:
-            msg = (
-                "Verify stagnation guard tripped: identical trial-merge verification failure "
-                f"repeated across consecutive rounds (round {round_num}, fingerprint={fp[:12]})."
-            )
-            return runtime.pause_cb(
-                spec, run, msg, handoff_stage=HandoffStage.CONVERGE, error_excerpt=drift_fail
-            )
-        last_drift_fp = fp or None
 
         if round_num >= runtime.config.max_autofix_rounds:
             msg = (
@@ -278,7 +264,6 @@ def land_or_gate_with_drift_autofix(
             initial_pr=current_pr,
             initial_round=round_num,
             initial_prev_head_sha=new_head,
-            initial_last_verify_fp=last_drift_fp,
             stop_event=stop_event,
         )
         if not re_out.passed:

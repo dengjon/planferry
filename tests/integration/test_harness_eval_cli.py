@@ -19,6 +19,7 @@ from forgecruise.models import (
 )
 from forgecruise.runners._protocol import build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from rich.text import Text
 from typer.testing import CliRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -35,23 +36,29 @@ def _git(repo: Path, *args: str) -> str:
     ).strip()
 
 
+@pytest.mark.parametrize("force_color", [None, "1"], ids=["plain", "color"])
 def test_harness_eval_cli_runs_standalone_without_workspace_and_preserves_review_cmd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    force_color: str | None,
 ) -> None:
     # Run from an empty directory with NO `.forgecruise/config.yaml` to verify offline usability.
     monkeypatch.chdir(tmp_path)
 
+    # Rich can insert ANSI styling between the two dashes of a long option.
+    help_env = {"FORCE_COLOR": force_color, "NO_COLOR": None, "TERM": "xterm"}
+
     # Top-level `forgecruise review` remains untouched and registered.
-    review_help = cli_runner.invoke(app, ["review", "--help"])
+    review_help = cli_runner.invoke(app, ["review", "--help"], env=help_env)
     assert review_help.exit_code == 0
-    assert "--worktree" in review_help.stdout
+    assert "--worktree" in Text.from_ansi(review_help.stdout).plain.split()
 
     # `forgecruise harness eval --help` is cleanly wired under `harness`.
-    eval_help = cli_runner.invoke(app, ["harness", "eval", "--help"])
+    eval_help = cli_runner.invoke(app, ["harness", "eval", "--help"], env=help_env)
     assert eval_help.exit_code == 0
-    assert "--suite" in eval_help.stdout
-    assert "--baseline" in eval_help.stdout
+    eval_tokens = Text.from_ansi(eval_help.stdout).plain.split()
+    assert "--suite" in eval_tokens
+    assert "--baseline" in eval_tokens
 
     # Orca is strictly rejected as an independent reviewer backend.
     orca_res = cli_runner.invoke(

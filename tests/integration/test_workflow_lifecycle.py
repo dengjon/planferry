@@ -1371,9 +1371,10 @@ def test_verify_autofix_zero_worktree_changes_trips_gate3_immediately(
     assert len(runner.coding_calls) == 2
 
 
-def test_identical_repeated_verify_ci_failure_trips_gate3_early(
+def test_verify_ci_failure_governed_by_max_autofix_rounds_not_regex_fingerprint(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
+    """Distinct verify/CI Auto-Fix retries are bounded by `max_autofix_rounds`, never regex FP."""
     _create_branch(temp_repo, "feat/verify-repeat-fp")
 
     class _AlwaysFailingRemoteCIHost(LocalGitAdapter):
@@ -1399,13 +1400,9 @@ def test_identical_repeated_verify_ci_failure_trips_gate3_early(
         ) -> str:
             _ = (pr_number, head_sha, max_bytes)
             self.calls += 1
-            # Volatile timestamp, run ID, duration, and tmp path differ each round,
-            # while the underlying failure is identical.
             return (
                 f"[GitHub Actions run {5000 + self.calls} failed log]\n"
-                f"2026-12-22T12:0{self.calls}:00.123456Z "
-                f"FAILED tests/test_stable.py::test_invariant in {self.calls}.42s "
-                f"(/tmp/pytest-of-ci/pytest-{self.calls}/test_invariant0)\n"
+                "FAILED tests/test_stable.py::test_invariant\n"
                 "AssertionError: mismatch"
             )
 
@@ -1443,22 +1440,59 @@ def test_identical_repeated_verify_ci_failure_trips_gate3_early(
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug="repeat-verify-fp",
-        title="Repeated identical verify/CI failure trips Gate 3 early",
+        title="Distinct verify autofix attempts run up to max_autofix_rounds",
         target_branch="feat/verify-repeat-fp",
         allowed_paths=["app/"],
     )
     spec_store.mark_ready(spec.id)
 
-    runs = engine.tick()
+    runs = engine.tick(spec_id=spec.id)
     assert len(runs) == 1
     run = runs[0]
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
-    # Trips at round 1 (after round 0 and round 1 produced identical failure fingerprint)
-    assert run.autofix_round == 1
-    assert "identical verification/ci failure repeated" in run.status_reason.lower()
-    # Initial coding + 1 autofix round only (rounds 2 and 3 avoided)
-    assert len(runner.coding_calls) == 2
+    # All 3 distinct Auto-Fix rounds run before tripping the circuit breaker (not aborted at r1)
+    assert run.autofix_round == 3
+    assert "circuit breaker tripped" in run.status_reason.lower()
+    assert len(runner.coding_calls) == 4
+
+    # Legitimate alternative fix succeeding on round 2 converges even when r0 & r1 hit same error
+    _create_branch(temp_repo, "feat/verify-alt-fix")
+    verify_cmd = "python3 -B -c \"from app.alt import VAL; assert VAL == 2, 'still wrong'\""
+    cfg2 = cfg.model_copy(update={"max_autofix_rounds": 2, "default_verify_cmd": verify_cmd})
+    runner2 = MockRunner(
+        {
+            "FIX-002": MockScenario(
+                initial_files={"app/alt.py": "VAL = 0\n"},
+                autofix_files_by_round={
+                    1: {"app/alt.py": "VAL = 1\n"},
+                    2: {"app/alt.py": "VAL = 2\n"},
+                },
+            )
+        }
+    )
+    engine2 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg2,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner2,
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="verify-alt-fix",
+        title="Alternative fix on round 2 converges after identical r0/r1 verify error",
+        target_branch="feat/verify-alt-fix",
+        allowed_paths=["app/"],
+        verify_cmd=verify_cmd,
+    )
+    spec_store.mark_ready(spec2.id)
+    runs2 = engine2.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+    assert runs2[0].autofix_round == 2
 
 
 def test_solo_mode_skips_duplicate_review_and_verify_when_profiles_match(
@@ -2622,12 +2656,13 @@ def test_merge_queue_in_lock_pr_validation_and_prelock_unmergeable_routing(
     assert closed_host.calls == 2
 
 
-def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_autofix(
+def test_conflict_reentry_routes_through_review_ops_and_autofix_converges(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
-    """Two-pass conflict re-entry review must not consume `FINAL_BLOCKER_AUDIT` in Pass 1."""
+    """Post-conflict review routes directly through `_review_ops` on `new_base..new_head`."""
     from forgecruise.models import (
         FinalAuditStatus,
+        FindingDelta,
         ReviewFinding,
         ReviewMode,
     )
@@ -2667,40 +2702,38 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
             return pr
 
     final_audit_heads: list[str] = []
-    pass2_failed_once = False
+    post_conflict_full_calls: list[ReviewRequest] = []
+    reentry_failed_once = False
 
-    pad = "".join(f"PAD_{i} = {i}\n" for i in range(1800))
-
-    class _AuditTrackingRunner(MockRunner):
+    class _UnifiedReentryRunner(MockRunner):
         def run_coding(
             self, request: CodingRequest, lessons: list[Lesson], **_kw: object
         ) -> CodingResult:
             if request.is_autofix:
                 if "conflict" in request.verify_failure_output.lower():
                     (request.worktree_path / "app" / "ra.py").write_text(
-                        f"RA = 3  # merged\n{pad}", encoding="utf-8"
+                        "RA = 3  # merged\n", encoding="utf-8"
                     )
                     return CodingResult(summary="resolved conflict", duration_ms=10)
                 (request.worktree_path / "app" / "ra.py").write_text(
-                    f"RA = 4  # fixed pass2 finding\n{pad}", encoding="utf-8"
+                    "RA = 4  # fixed post-conflict blocker\n", encoding="utf-8"
                 )
-                return CodingResult(summary="fixed pass2 blocker", duration_ms=10)
+                return CodingResult(summary="fixed post-conflict blocker", duration_ms=10)
             return super().run_coding(request, lessons)
 
         def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
-            nonlocal pass2_failed_once
+            nonlocal reentry_failed_once
             if request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
                 final_audit_heads.append(request.head_sha)
                 return ReviewResult(summary="final audit clean", findings=[], duration_ms=5)
-            # Pass 1 (FULL conflict re-entry) hits real Tier-1 truncation (>16 KB diff) and passes;
-            # Pass 2 (DELTA) reports a blocking finding so AutoFix produces H_fix.
-            if drifted and request.prev_head_sha is not None and not pass2_failed_once:
-                pass2_failed_once = True
+            if drifted and not reentry_failed_once:
+                reentry_failed_once = True
+                post_conflict_full_calls.append(request)
                 return ReviewResult(
-                    summary="pass2 delta found blocker",
+                    summary="post-conflict full review found blocker",
                     findings=[
                         ReviewFinding(
-                            id="p2-1",
+                            id="rc-1",
                             run_id=request.run_id,
                             round_num=request.round_num,
                             file_path="app/ra.py",
@@ -2712,16 +2745,6 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
                             evidence_trace="app/ra.py:1 -> RA = 3",
                         )
                     ],
-                    duration_ms=5,
-                )
-            if (
-                drifted
-                and request.review_mode == ReviewMode.DISCOVERY
-                and not request.scoped_followup
-            ):
-                return ReviewResult(
-                    summary="pass1 full clean with reported truncation",
-                    findings=[],
                     diff_coverage_ratio=0.5,
                     tier1_coverage_ratio=0.5,
                     truncated_bytes=4096,
@@ -2736,16 +2759,13 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
                 duration_ms=5,
             )
 
-    cfg = load_config(temp_repo)
-    cfg = cfg.model_copy(
+    cfg = load_config(temp_repo).model_copy(
         update={
             "auto_resolve_conflicts": True,
             "max_conflict_resolve_rounds": 2,
             "max_autofix_rounds": 2,
-            "review_policy": cfg.review_policy.model_copy(
-                update={
-                    "skeptic_verifier_mode": "off",
-                }
+            "review_policy": load_config(temp_repo).review_policy.model_copy(
+                update={"skeptic_verifier_mode": "off"}
             ),
         }
     )
@@ -2753,13 +2773,13 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
         slug="reentry-audit",
-        title="Defer final audit across two-pass conflict reentry",
+        title="Single-pass unified review after conflict resolution",
         target_branch="feat/reentry-audit",
         allowed_paths=["app/ra.py"],
     )
     spec_store.mark_ready(spec.id)
 
-    runner = _AuditTrackingRunner(
+    runner = _UnifiedReentryRunner(
         {"FIX-001": MockScenario(initial_files={"app/ra.py": "RA = 1\n"})}
     )
     engine = WorkflowEngine(
@@ -2776,12 +2796,19 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
     assert len(runs) == 1
     run = runs[0]
     assert run.phase == RunPhase.MERGED
-    assert pass2_failed_once is True
-    # FINAL_BLOCKER_AUDIT is retired (0 claims written) while Pass 1 + Pass 2 + AutoFix converge
+    assert reentry_failed_once is True
+    assert len(post_conflict_full_calls) == 1
+    # Full review of new_base..new_head ran with prev_head_sha=None (no split 2-pass matrix)
+    assert post_conflict_full_calls[0].prev_head_sha is None
     assert final_audit_heads == []
     audit_state = runtime_store.get_review_audit_state(run.id)
     assert audit_state.had_tier1_truncation is True
     assert audit_state.final_audit_status == FinalAuditStatus.NOT_REQUIRED
+    persisted = runtime_store.list_findings(run.id)
+    assert any(
+        f.title == "Conflict merge dropped validation" and f.delta == FindingDelta.FIXED
+        for f in persisted
+    )
 
 
 def test_post_conflict_keep_ours_merge_commit_skips_autofix_tree_stagnation(
@@ -3020,14 +3047,10 @@ def test_post_conflict_drift_autofix_propagates_no_force_push(
     assert all(fp is False for _sha, fp in push_force_flags[1:])
 
 
-def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_deltas(
+def test_conflict_resolution_allows_import_and_caller_fixes_within_allowed_paths(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
-    """Two-pass conflict re-entry persists merged findings at loop `round_num` without clobber."""
-    from forgecruise.models import (
-        FindingDelta,
-        ReviewFinding,
-    )
+    """Merge conflict requiring top-of-file import + caller fix inside `allowed_paths` merges."""
 
     def _git(repo: Path, *args: str) -> str:
         return subprocess.run(
@@ -3038,16 +3061,22 @@ def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_d
             text=True,
         ).stdout.strip()
 
-    _create_branch(temp_repo, "feat/reentry-deltas")
-    _git(temp_repo, "checkout", "feat/reentry-deltas")
-    (temp_repo / "app" / "rd.py").write_text("RD = 0\n", encoding="utf-8")
-    _git(temp_repo, "add", "app/rd.py")
-    _git(temp_repo, "commit", "-m", "seed rd")
+    _create_branch(temp_repo, "feat/semantic-merge")
+    _git(temp_repo, "checkout", "feat/semantic-merge")
+    (temp_repo / "app" / "core.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (temp_repo / "app" / "caller.py").write_text(
+        "from app.core import compute\n\ndef run_caller() -> int:\n    return compute(5)\n",
+        encoding="utf-8",
+    )
+    _git(temp_repo, "add", "app/core.py", "app/caller.py")
+    _git(temp_repo, "commit", "-m", "seed core and caller")
     _git(temp_repo, "checkout", "main")
 
     drifted = False
 
-    class _DriftBeforeLandHost(LocalGitAdapter):
+    class _SemanticDriftHost(LocalGitAdapter):
         def get_pull_request(
             self, *, branch_name: str, pr_number: int | None = None
         ) -> PullRequestInfo | None:
@@ -3055,380 +3084,93 @@ def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_d
             pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
             if pr is not None and not drifted:
                 drifted = True
-                _git(temp_repo, "checkout", "feat/reentry-deltas")
-                (temp_repo / "app" / "rd.py").write_text("RD = 2\n", encoding="utf-8")
-                _git(temp_repo, "add", "app/rd.py")
-                _git(temp_repo, "commit", "-m", "drift rd")
+                _git(temp_repo, "checkout", "feat/semantic-merge")
+                (temp_repo / "app" / "core.py").write_text(
+                    "def compute(x: int, *, scale: int = 2) -> int:\n    return x * scale\n",
+                    encoding="utf-8",
+                )
+                _git(temp_repo, "add", "app/core.py")
+                _git(temp_repo, "commit", "-m", "target branch adds scale arg")
                 _git(temp_repo, "checkout", "main")
                 return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
             return pr
 
-    pass2_reported = False
+    merge_commit_heads: list[str] = []
 
-    class _DeltaCollisionRunner(MockRunner):
+    class _SemanticMergeRunner(MockRunner):
         def run_coding(
             self, request: CodingRequest, lessons: list[Lesson], **_kw: object
         ) -> CodingResult:
-            if request.is_autofix:
-                if "conflict" in request.verify_failure_output.lower():
-                    (request.worktree_path / "app" / "rd.py").write_text(
-                        "RD = 3  # merged\n", encoding="utf-8"
-                    )
-                    return CodingResult(summary="resolved conflict", duration_ms=10)
-                (request.worktree_path / "app" / "rd.py").write_text(
-                    "RD = 4  # fixed delta finding\n", encoding="utf-8"
+            if request.is_autofix and "conflict" in request.verify_failure_output.lower():
+                # 1. Top-of-file import added outside the conflict hunk in `app/core.py`
+                (request.worktree_path / "app" / "core.py").write_text(
+                    "import math\n\n"
+                    "def compute(x: int, *, scale: int = 2) -> int:\n"
+                    "    return int(math.fabs(x * scale)) + 10\n",
+                    encoding="utf-8",
                 )
-                return CodingResult(summary="fixed delta finding", duration_ms=10)
+                # 2. Non-conflicting caller file updated within `allowed_paths`
+                (request.worktree_path / "app" / "caller.py").write_text(
+                    "from app.core import compute\n\n"
+                    "def run_caller() -> int:\n"
+                    "    return compute(5, scale=3)\n",
+                    encoding="utf-8",
+                )
+                return CodingResult(summary="resolved conflict + import + caller", duration_ms=10)
             return super().run_coding(request, lessons)
 
         def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
-            nonlocal pass2_reported
-            if not drifted:
-                return ReviewResult(summary="round 0 clean", findings=[], duration_ms=5)
-            # Post-conflict Pass 1 (FULL): emits a non-blocking MINOR finding
-            if request.prev_head_sha is None:
-                return ReviewResult(
-                    summary="pass1 full clean with minor note",
-                    findings=[
-                        ReviewFinding(
-                            id="full-minor-1",
-                            run_id=request.run_id,
-                            round_num=request.round_num,
-                            file_path="app/rd.py",
-                            line=1,
-                            severity=FindingSeverity.MINOR,
-                            category="style",
-                            title="Document RD constant",
-                            detail="Consider adding a short comment for RD.",
-                        )
-                    ],
-                    duration_ms=5,
-                )
-            # Post-conflict Pass 2 (scoped follow-up at loop round 0): reports a blocking MAJOR
-            if request.scoped_followup and not pass2_reported:
-                pass2_reported = True
-                return ReviewResult(
-                    summary="pass2 delta found blocker",
-                    findings=[
-                        ReviewFinding(
-                            id="delta-major-1",
-                            run_id=request.run_id,
-                            round_num=request.round_num,
-                            file_path="app/rd.py",
-                            line=1,
-                            severity=FindingSeverity.MAJOR,
-                            category="correctness",
-                            title="Merge dropped RD validation",
-                            detail="RD validation was dropped during merge.",
-                        )
-                    ],
-                    duration_ms=5,
-                )
-            return ReviewResult(
-                summary="clean",
-                findings=[],
-                resolved_finding_ids=[f.id for f in request.prior_findings],
-                duration_ms=5,
-            )
+            if drifted:
+                merge_commit_heads.append(request.head_sha)
+            return ReviewResult(summary="clean", findings=[], duration_ms=5)
 
+    verify_cmd = 'python3 -B -c "from app.caller import run_caller; assert run_caller() == 25"'
     cfg = load_config(temp_repo).model_copy(
         update={
             "auto_resolve_conflicts": True,
             "max_conflict_resolve_rounds": 2,
             "max_autofix_rounds": 2,
+            "default_verify_cmd": verify_cmd,
         }
     )
     spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
-        slug="reentry-deltas",
-        title="Preserve Pass 1 + Pass 2 findings across round 0 -> round 1",
-        target_branch="feat/reentry-deltas",
-        allowed_paths=["app/rd.py"],
+        slug="semantic-merge",
+        title="Semantic merge resolution with top-of-file import and caller fix",
+        target_branch="feat/semantic-merge",
+        allowed_paths=["app/core.py", "app/caller.py"],
+        verify_cmd=verify_cmd,
     )
     spec_store.mark_ready(spec.id)
 
+    runner = _SemanticMergeRunner(
+        {
+            spec.id: MockScenario(
+                initial_files={
+                    "app/core.py": "def compute(x: int) -> int:\n    return x * 3 + 10\n",
+                }
+            )
+        }
+    )
     engine = WorkflowEngine(
         repo_root=temp_repo,
         config=cfg,
         spec_store=spec_store,
         store=runtime_store,
         sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
-        runner=_DeltaCollisionRunner(
-            {"FIX-001": MockScenario(initial_files={"app/rd.py": "RD = 1\n"})}
-        ),
-        host=_DriftBeforeLandHost(temp_repo, runtime_store),
+        runner=runner,
+        host=_SemanticDriftHost(temp_repo, runtime_store),
     )
 
     runs = engine.tick(spec_id=spec.id)
     assert len(runs) == 1
     run = runs[0]
     assert run.phase == RunPhase.MERGED
-    assert pass2_reported is True
-
-    persisted = runtime_store.list_findings(run.id)
-    titles_by_round = {(f.round_num, f.title): f for f in persisted}
-    # Both Pass 1's MINOR finding AND Pass 2's MAJOR finding must survive at round 0!
-    assert (0, "Document RD constant") in titles_by_round
-    assert (0, "Merge dropped RD validation") in titles_by_round
-    # AutoFix round 1 resolved Pass 2's MAJOR finding -> FindingDelta.FIXED (never deleted!)
-    assert titles_by_round[(0, "Merge dropped RD validation")].delta == FindingDelta.FIXED
-
-
-def test_conflict_reentry_preserves_pending_pass2_across_autofix_both_orders(
-    temp_repo: Path, runtime_store: RuntimeStore
-) -> None:
-    """When Pass 1 fails on conflict re-entry, incomplete Pass 2 still runs after Auto-Fix."""
-    from forgecruise.models import (
-        CodeAnchor,
-        LedgerResolutionVerdict,
-        ReviewFinding,
-    )
-
-    def _git(repo: Path, *args: str) -> str:
-        return subprocess.run(
-            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
-            cwd=repo,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-
-    # --- Sub-case A: empty frozen_ledger -> Pass 1 (FULL) fails -> Pass 2 (DELTA from old_H) ---
-    _create_branch(temp_repo, "feat/reentry-pass2-a")
-    _git(temp_repo, "checkout", "feat/reentry-pass2-a")
-    (temp_repo / "app" / "pa.py").write_text("PA = 0\n", encoding="utf-8")
-    _git(temp_repo, "add", "app/pa.py")
-    _git(temp_repo, "commit", "-m", "seed pa")
-    _git(temp_repo, "checkout", "main")
-
-    drifted_a = False
-    old_h_a: list[str] = []
-    post_conflict_delta_prevs: list[str] = []
-    pass1_failed_a = False
-
-    class _DriftHostA(LocalGitAdapter):
-        def get_pull_request(
-            self, *, branch_name: str, pr_number: int | None = None
-        ) -> PullRequestInfo | None:
-            nonlocal drifted_a
-            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
-            if pr is not None and not drifted_a:
-                drifted_a = True
-                old_h_a.append(pr.head_sha)
-                _git(temp_repo, "checkout", "feat/reentry-pass2-a")
-                (temp_repo / "app" / "pa.py").write_text("PA = 2\n", encoding="utf-8")
-                _git(temp_repo, "add", "app/pa.py")
-                _git(temp_repo, "commit", "-m", "drift pa")
-                _git(temp_repo, "checkout", "main")
-                return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
-            return pr
-
-    class _FullFailThenDeltaRunner(MockRunner):
-        def run_coding(
-            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
-        ) -> CodingResult:
-            if request.is_autofix:
-                if "conflict" in request.verify_failure_output.lower():
-                    (request.worktree_path / "app" / "pa.py").write_text(
-                        "PA = 3\n", encoding="utf-8"
-                    )
-                    return CodingResult(summary="resolved pa conflict", duration_ms=10)
-                (request.worktree_path / "app" / "pa.py").write_text("PA = 4\n", encoding="utf-8")
-                return CodingResult(summary="fixed pass1 full blocker", duration_ms=10)
-            return super().run_coding(request, lessons)
-
-        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
-            nonlocal pass1_failed_a
-            if drifted_a and request.prev_head_sha is None and not pass1_failed_a:
-                pass1_failed_a = True
-                return ReviewResult(
-                    summary="pass1 full found blocker",
-                    findings=[
-                        ReviewFinding(
-                            id="pa-full-1",
-                            run_id=request.run_id,
-                            round_num=request.round_num,
-                            file_path="app/pa.py",
-                            line=1,
-                            severity=FindingSeverity.MAJOR,
-                            category="correctness",
-                            title="PA full defect",
-                            detail="PA must be 4 after merge.",
-                        )
-                    ],
-                    duration_ms=5,
-                )
-            if drifted_a and request.prev_head_sha is not None:
-                post_conflict_delta_prevs.append(request.prev_head_sha)
-            resolutions = [
-                LedgerResolutionVerdict(
-                    finding_id=f.id,
-                    status="resolved",
-                    rationale="fixed",
-                    anchors=[
-                        CodeAnchor(
-                            side="head",
-                            file_path=f.file_path or "app/pa.py",
-                            start_line=1,
-                            end_line=1,
-                            quote=(request.worktree_path / (f.file_path or "app/pa.py"))
-                            .read_text(encoding="utf-8")
-                            .splitlines()[0],
-                        )
-                    ],
-                )
-                for f in request.prior_findings
-            ]
-            return ReviewResult(
-                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
-            )
-
-    cfg = load_config(temp_repo).model_copy(
-        update={
-            "auto_resolve_conflicts": True,
-            "max_conflict_resolve_rounds": 2,
-            "max_autofix_rounds": 3,
-        }
-    )
-    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
-    spec_a = spec_store.create_spec(
-        kind=SpecKind.FIX,
-        slug="reentry-pass2-a",
-        title="Preserve delta baseline after full pass1 fails",
-        target_branch="feat/reentry-pass2-a",
-        allowed_paths=["app/pa.py"],
-    )
-    spec_store.mark_ready(spec_a.id)
-    engine_a = WorkflowEngine(
-        repo_root=temp_repo,
-        config=cfg,
-        spec_store=spec_store,
-        store=runtime_store,
-        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
-        runner=_FullFailThenDeltaRunner(
-            {spec_a.id: MockScenario(initial_files={"app/pa.py": "PA = 1\n"})}
-        ),
-        host=_DriftHostA(temp_repo, runtime_store),
-    )
-    runs_a = engine_a.tick(spec_id=spec_a.id)
-    assert len(runs_a) == 1 and runs_a[0].phase == RunPhase.MERGED
-    assert pass1_failed_a is True
-    # After AutoFix fixed Pass 1's finding, Pass 2 delta MUST use pre-conflict `old_H` as baseline!
-    assert old_h_a and old_h_a[0] in post_conflict_delta_prevs
-
-    # --- Sub-case B: non-empty frozen_ledger -> Pass 1 (DELTA) fails -> Pass 2 (FULL) runs ---
-    _create_branch(temp_repo, "feat/reentry-pass2-b")
-    _git(temp_repo, "checkout", "feat/reentry-pass2-b")
-    (temp_repo / "app" / "pb.py").write_text("PB = 0\n", encoding="utf-8")
-    _git(temp_repo, "add", "app/pb.py")
-    _git(temp_repo, "commit", "-m", "seed pb")
-    _git(temp_repo, "checkout", "main")
-
-    drifted_b = False
-    r0_failed_b = False
-    delta_failed_b = False
-    post_conflict_full_heads: list[str] = []
-
-    class _DriftHostB(LocalGitAdapter):
-        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
-            nonlocal drifted_b
-            if r0_failed_b and not drifted_b and kwargs.get("refresh_number") is None:
-                drifted_b = True
-                _git(temp_repo, "checkout", "feat/reentry-pass2-b")
-                (temp_repo / "app" / "pb.py").write_text("PB = 99\n", encoding="utf-8")
-                _git(temp_repo, "add", "app/pb.py")
-                _git(temp_repo, "commit", "-m", "drift pb during autofix")
-                _git(temp_repo, "checkout", "main")
-            return super().ensure_pull_request(**kwargs)
-
-    class _DeltaFailThenFullRunner(MockRunner):
-        def __init__(self, scenarios: dict[str, MockScenario]) -> None:
-            super().__init__(scenarios)
-            self.fix_n = 0
-
-        def run_coding(
-            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
-        ) -> CodingResult:
-            if request.is_autofix:
-                self.fix_n += 1
-                (request.worktree_path / "app" / "pb.py").write_text(
-                    f"PB = {10 + self.fix_n}\n", encoding="utf-8"
-                )
-                return CodingResult(summary=f"pb edit {self.fix_n}", duration_ms=10)
-            return super().run_coding(request, lessons)
-
-        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
-            nonlocal r0_failed_b, delta_failed_b
-            if not r0_failed_b:
-                r0_failed_b = True
-                return ReviewResult(
-                    summary="round 0 blocker",
-                    findings=[
-                        ReviewFinding(
-                            id="pb-r0-1",
-                            run_id=request.run_id,
-                            round_num=request.round_num,
-                            file_path="app/pb.py",
-                            line=1,
-                            severity=FindingSeverity.MAJOR,
-                            category="correctness",
-                            title="Initial PB defect",
-                            detail="Initial PB must be updated.",
-                        )
-                    ],
-                    duration_ms=5,
-                )
-            if drifted_b and request.scoped_followup and not delta_failed_b:
-                delta_failed_b = True
-                return ReviewResult(
-                    summary="pass1 delta found new defect",
-                    findings=[
-                        ReviewFinding(
-                            id="pb-delta-1",
-                            run_id=request.run_id,
-                            round_num=request.round_num,
-                            file_path="app/pb.py",
-                            line=1,
-                            severity=FindingSeverity.MAJOR,
-                            category="correctness",
-                            title="Conflict merge regression in PB",
-                            detail="Merge introduced regression in PB.",
-                        )
-                    ],
-                    resolved_finding_ids=[f.id for f in request.prior_findings],
-                    duration_ms=5,
-                )
-            if drifted_b and request.prev_head_sha is None:
-                post_conflict_full_heads.append(request.head_sha)
-            return ReviewResult(
-                summary="clean",
-                findings=[],
-                resolved_finding_ids=[f.id for f in request.prior_findings],
-                duration_ms=5,
-            )
-
-    spec_b = spec_store.create_spec(
-        kind=SpecKind.FIX,
-        slug="reentry-pass2-b",
-        title="Preserve full T->candidate pass after delta pass1 fails",
-        target_branch="feat/reentry-pass2-b",
-        allowed_paths=["app/pb.py"],
-    )
-    spec_store.mark_ready(spec_b.id)
-    engine_b = WorkflowEngine(
-        repo_root=temp_repo,
-        config=cfg,
-        spec_store=spec_store,
-        store=runtime_store,
-        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
-        runner=_DeltaFailThenFullRunner(
-            {spec_b.id: MockScenario(initial_files={"app/pb.py": "PB = 1\n"})}
-        ),
-        host=_DriftHostB(temp_repo, runtime_store),
-    )
-    runs_b = engine_b.tick(spec_id=spec_b.id)
-    assert len(runs_b) == 1 and runs_b[0].phase == RunPhase.MERGED
-    assert delta_failed_b is True
-    # Full `T -> candidate` pass MUST have run on the final fixed commit before landing!
-    assert runs_b[0].head_sha in post_conflict_full_heads
+    assert drifted is True
+    assert len(merge_commit_heads) == 1
+    # Verify the post-conflict candidate is a valid 2-parent merge commit
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", merge_commit_heads[0]).split()[1:]
+    assert len(parents) == 2
+    assert "import math" in _git(temp_repo, "show", "feat/semantic-merge:app/core.py")
+    assert "scale=3" in _git(temp_repo, "show", "feat/semantic-merge:app/caller.py")

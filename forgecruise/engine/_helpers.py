@@ -134,19 +134,6 @@ def _excerpt(text: str, *, limit: int = 2400) -> str:
     return f"{head}{marker}{tail}" if head else f"{marker.lstrip()}{tail}"
 
 
-_VERIFY_ISO_TS_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
-)
-_VERIFY_TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
-_VERIFY_HEAD_SHA_RE = re.compile(r"\bhead=[0-9a-fA-F]{7,40}\b")
-_VERIFY_ACTIONS_URL_RE = re.compile(r"actions/runs/\d+(?:/job/\d+)?", re.IGNORECASE)
-_VERIFY_ACTIONS_RUN_HEADER_RE = re.compile(r"github actions run \d+", re.IGNORECASE)
-_VERIFY_TMP_PATH_RE = re.compile(r"(?:/private)?/(?:tmp|var/folders)/[^\s:'\"<>|]+")
-_VERIFY_PYTEST_TMP_RE = re.compile(r"pytest-of-[^\s/]+/pytest-\d+")
-_VERIFY_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
-_VERIFY_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min)\b")
-
-
 def _format_verify_failure(
     cmd_res: CommandExecutionResult,
     refreshed_pr: PullRequestInfo,
@@ -189,23 +176,8 @@ def _format_fast_verify_failure(cmd_res: CommandExecutionResult) -> str:
 
 
 def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
-    """Return a deterministic SHA-256 fingerprint stripping volatile timestamps/durations/paths."""
-    text = failure_output.strip()
-    if not text:
-        return ""
-    for pattern, repl in (
-        (_VERIFY_ISO_TS_RE, "<ts>"),
-        (_VERIFY_TIME_RE, "<time>"),
-        (_VERIFY_HEAD_SHA_RE, "head=<sha>"),
-        (_VERIFY_ACTIONS_URL_RE, "actions/runs/<id>"),
-        (_VERIFY_ACTIONS_RUN_HEADER_RE, "github actions run <id>"),
-        (_VERIFY_TMP_PATH_RE, "<tmp>"),
-        (_VERIFY_PYTEST_TMP_RE, "<pytest-tmp>"),
-        (_VERIFY_HEX_ADDR_RE, "<addr>"),
-        (_VERIFY_DURATION_RE, "<dur>"),
-    ):
-        text = pattern.sub(repl, text)
-    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    """Whitespace-normalized SHA-256 helper retained for `solo.py` compatibility."""
+    normalized = re.sub(r"\s+", " ", failure_output.strip()).lower()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
 
 
