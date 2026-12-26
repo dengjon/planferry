@@ -37,6 +37,39 @@ from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
+def _merged_peer_promotions(
+    source_branch: str, target_branch: str, all_specs: list[SpecContract]
+) -> list[SpecContract]:
+    return [
+        s
+        for s in all_specs
+        if s.is_promotion
+        and s.promote_from == source_branch
+        and s.target_branch == target_branch
+        and s.status == SpecStatus.MERGED
+    ]
+
+
+def find_missing_prior_promotion_evidence(
+    runtime: EngineRuntime, source_branch: str, target_branch: str, all_specs: list[SpecContract]
+) -> str | None:
+    """Return a fail-closed reason when a merged peer Promotion lacks local MERGED runs."""
+    peers = _merged_peer_promotions(source_branch, target_branch, all_specs)
+    missing = sorted(
+        {
+            other.id
+            for other in peers
+            if not runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED])
+        }
+    )
+    if not missing:
+        return None
+    return (
+        f"Missing local merged run evidence for prior Promotion {', '.join(missing)} "
+        f"({source_branch} -> {target_branch}); reconcile on the host with verified history."
+    )
+
+
 class PromotionEnvelope:
     """Resolve Promotion membership and authorization without constructing a merge queue."""
 
@@ -51,18 +84,15 @@ class PromotionEnvelope:
         *,
         target_sha: str,
     ) -> list[str]:
+        if missing_reason := find_missing_prior_promotion_evidence(
+            self.runtime, source_branch, target_branch, all_specs
+        ):
+            raise WorkspaceError(missing_reason)
         heads: list[str] = []
-        for other in all_specs:
-            if (
-                not other.is_promotion
-                or other.promote_from != source_branch
-                or other.target_branch != target_branch
-                or other.status != SpecStatus.MERGED
-            ):
-                continue
+        for other in _merged_peer_promotions(source_branch, target_branch, all_specs):
             runs = self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED])
             if not runs:
-                continue
+                raise WorkspaceError(f"Missing local merged run evidence for {other.id}")
             for run in runs:
                 # Never drop an uncertain exclusion: that would restore the old member grants.
                 head = run.head_sha
@@ -92,29 +122,24 @@ class PromotionEnvelope:
 
     def is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:
         """Return True only when all branch members are merged AND unpromoted commits exist."""
-        if not spec.promote_from or not promotion_members_ready(spec, all_specs):
-            return False
         source_branch = spec.promote_from
-        if not (
-            self.runtime.sandbox.branch_exists(source_branch)
-            and self.runtime.sandbox.branch_exists(spec.target_branch)
+        if (
+            not source_branch
+            or not promotion_members_ready(spec, all_specs)
+            or not self.runtime.sandbox.branch_exists(source_branch)
+            or not self.runtime.sandbox.branch_exists(spec.target_branch)
         ):
             return False
         try:
             _m, _c, commits_ahead = self.runtime.sandbox.check_branch_mergeability(
                 source_branch, spec.target_branch
             )
-        except WorkspaceError:
-            return False
-        if commits_ahead <= 0:
-            return False
-        try:
+            if commits_ahead <= 0:
+                return False
             source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+            target_sha = self.runtime.resolve_target_branch_sha(spec.target_branch)
             prior_heads = self._prior_promoted_source_heads(
-                source_branch,
-                spec.target_branch,
-                all_specs,
-                target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
+                source_branch, spec.target_branch, all_specs, target_sha=target_sha
             )
             return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
         except WorkspaceError:
@@ -132,21 +157,15 @@ class PromotionEnvelope:
         if not spec.promote_from:
             return []
         source_branch, target_branch = spec.promote_from, spec.target_branch
-        if target_sha is None:
-            target_sha = self.runtime.resolve_target_branch_sha(target_branch)
-        if source_sha is None:
-            source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+        target_sha = target_sha or self.runtime.resolve_target_branch_sha(target_branch)
+        source_sha = source_sha or self.runtime.resolve_target_branch_sha(source_branch)
         prior_heads = self._prior_promoted_source_heads(
             source_branch, target_branch, all_specs, target_sha=target_sha
         )
-        log_args = [
-            "log",
-            "--format=%s",
-            source_sha,
-            f"^{target_sha}",
-            *(f"^{p}" for p in prior_heads),
-        ]
-        log_proc = self.runtime.run_target_git(log_args, check=False)
+        log_proc = self.runtime.run_target_git(
+            ["log", "--format=%s", source_sha, f"^{target_sha}", *(f"^{p}" for p in prior_heads)],
+            check=False,
+        )
         unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
 
         candidates = sorted(
@@ -164,9 +183,9 @@ class PromotionEnvelope:
             runs = self.runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
             merge_sha = runs[0].merge_sha if runs else None
             if merge_sha and merge_sha != "merged":
-                if self._is_commit_ancestor(merge_sha, target_sha):
-                    continue
-                if any(self._is_commit_ancestor(merge_sha, p_head) for p_head in prior_heads):
+                if self._is_commit_ancestor(merge_sha, target_sha) or any(
+                    self._is_commit_ancestor(merge_sha, p_head) for p_head in prior_heads
+                ):
                     continue
                 if self._is_commit_ancestor(merge_sha, source_sha):
                     unpromoted.append(member)
@@ -191,20 +210,11 @@ class PromotionEnvelope:
         )
 
     def compute_promotion_envelope_and_digest(
-        self,
-        spec: SpecContract,
-        *,
-        source_sha: str,
-        target_sha: str,
-        audit_base_sha: str,
+        self, spec: SpecContract, *, source_sha: str, target_sha: str, audit_base_sha: str
     ) -> tuple[list[SpecContract], SpecContract, str]:
         """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
         return compute_promotion_envelope_and_digest(
-            self,
-            spec,
-            source_sha=source_sha,
-            target_sha=target_sha,
-            audit_base_sha=audit_base_sha,
+            self, spec, source_sha=source_sha, target_sha=target_sha, audit_base_sha=audit_base_sha
         )
 
 
@@ -215,8 +225,7 @@ class PromotionCoordinator(PromotionEnvelope):
         self, runtime: EngineRuntime, convergence: ConvergenceLoop, merge_queue: MergeQueue
     ) -> None:
         super().__init__(runtime)
-        self.convergence = convergence
-        self.merge_queue = merge_queue
+        self.convergence, self.merge_queue = convergence, merge_queue
 
     def render_promotion_pr_body(
         self,
@@ -243,29 +252,27 @@ class PromotionCoordinator(PromotionEnvelope):
         if not spec.promote_from:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
 
+        rt = self.runtime
         source_branch, target_branch = spec.promote_from, spec.target_branch
-        guard = SpecImmutabilityGuard(self.runtime.spec_store, spec)
-        max_rounds = (
-            self.runtime.config.max_autofix_rounds if self.runtime.config.promotion_autofix else 0
-        )
-        host_id = self.runtime.config.resolved_host_id()
-        h_stage = HandoffStage.CONVERGE
+        guard = SpecImmutabilityGuard(rt.spec_store, spec)
+        max_rounds = rt.config.max_autofix_rounds if rt.config.promotion_autofix else 0
+        host_id, h_stage = rt.config.resolved_host_id(), HandoffStage.CONVERGE
 
-        if self.runtime.handoff_enabled():
-            assert self.runtime.handoff_channel is not None
+        if rt.handoff_enabled():
+            assert rt.handoff_channel is not None
             claim = HandoffEnvelope(
-                project_id=self.runtime.project_id,
+                project_id=rt.project_id,
                 spec_id=spec.id,
                 spec_sha=compute_spec_sha(spec),
                 owner=spec.owner,
                 executor_host=host_id,
-                stage=HandoffStage.CONVERGE,
+                stage=h_stage,
                 state=HandoffState.CONVERGING,
                 branch_name=source_branch,
             )
             try:
                 exec_id = claimed_run.id if claimed_run is not None else None
-                self.runtime.handoff_channel.claim_spec(
+                rt.handoff_channel.claim_spec(
                     claim, allow_same_host_reclaim=True, execution_id=exec_id
                 )
             except ClaimConflictError:
@@ -275,19 +282,19 @@ class PromotionCoordinator(PromotionEnvelope):
                         "status_reason": "Skipped promotion due to concurrent fc/state claim.",
                         "finished_at": utc_now_iso(),
                     }
-                    self.runtime.store.update_run(claimed_run.model_copy(update=upd))
+                    rt.store.update_run(claimed_run.model_copy(update=upd))
                 raise
 
-        self.runtime.fetch_target_origin()
-        if self.runtime.handoff_enabled():
-            self.runtime.sync_local_target_branch_from_origin(target_branch)
+        rt.fetch_target_origin()
+        if rt.handoff_enabled():
+            rt.sync_local_target_branch_from_origin(target_branch)
 
         if claimed_run is not None:
             run = claimed_run
         else:
-            self.runtime.sync_specs()
+            rt.sync_specs()
             run = RunRecord(
-                id=self.runtime.store.next_run_id(),
+                id=rt.store.next_run_id(),
                 spec_id=spec.id,
                 phase=RunPhase.VERIFYING,
                 stage=RunStage.CONVERGE,
@@ -297,48 +304,48 @@ class PromotionCoordinator(PromotionEnvelope):
                 executor_host=host_id,
                 lessons_used=[],
             )
-            self.runtime.store.create_run(run)
+            rt.store.create_run(run)
             msg = (
                 f"Started promotion run {run.id} for {spec.id} "
                 f"({source_branch} -> {target_branch})."
             )
             payload = {"branch": source_branch, "target_branch": target_branch, "promotion": True}
-            self.runtime.store.append_event(
+            rt.store.append_event(
                 "run.started", msg, spec_id=spec.id, run_id=run.id, payload=payload
             )
 
         merge_check_t0 = time.monotonic()
         try:
-            mergeable, conflicts, ahead = self.runtime.sandbox.check_branch_mergeability(
+            mergeable, conflicts, ahead = rt.sandbox.check_branch_mergeability(
                 source_branch, target_branch
             )
         except WorkspaceError as exc:
-            return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
+            return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
         if ahead == 0:
             zero_msg = (
                 f"Promotion branch {source_branch!r} has 0 commits ahead of "
                 f"{target_branch!r}; nothing to promote."
             )
-            return self.runtime.pause_cb(spec, run, zero_msg, handoff_stage=h_stage)
+            return rt.pause_cb(spec, run, zero_msg, handoff_stage=h_stage)
         if not mergeable:
             files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
             msg = (
                 f"Promotion branch {source_branch!r} has merge conflicts with "
                 f"{target_branch!r} in: {files}"
             )
-            record_promotion_conflict_step(self.runtime, run.id, msg, merge_check_t0)
-            return self.runtime.pause_cb(spec, run, msg, handoff_stage=h_stage)
+            record_promotion_conflict_step(rt, run.id, msg, merge_check_t0)
+            return rt.pause_cb(spec, run, msg, handoff_stage=h_stage)
 
         try:
-            wt_path, merge_base_sha, head_sha = self.runtime.sandbox.prepare_promotion_worktree(
+            wt_path, merge_base_sha, head_sha = rt.sandbox.prepare_promotion_worktree(
                 spec.id, source_branch, target_branch
             )
         except WorkspaceError as exc:
-            return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
+            return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
-        meta = self.runtime.safe_get_worktree_metadata(wt_path)
-        run = self.runtime.store.update_run(
+        meta = rt.safe_get_worktree_metadata(wt_path)
+        run = rt.store.update_run(
             run.model_copy(
                 update={
                     "worktree_path": str(wt_path),
@@ -350,12 +357,12 @@ class PromotionCoordinator(PromotionEnvelope):
                 }
             )
         )
-        self.runtime.safe_report_worktree_status(
+        rt.safe_report_worktree_status(
             wt_path, status="in_progress", comment=f"Promotion started for {spec.id}."
         )
 
-        all_specs = self.runtime.spec_store.list_specs(include_archived=True)
-        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
+        all_specs = rt.spec_store.list_specs(include_archived=True)
+        target_sha = rt.resolve_target_branch_sha(target_branch)
         audit_base_sha = merge_base_sha
         try:
             for p_head in self._prior_promoted_source_heads(
@@ -368,28 +375,25 @@ class PromotionCoordinator(PromotionEnvelope):
                 ):
                     audit_base_sha = p_head
             unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
-                spec,
-                source_sha=head_sha,
-                target_sha=target_sha,
-                audit_base_sha=audit_base_sha,
+                spec, source_sha=head_sha, target_sha=target_sha, audit_base_sha=audit_base_sha
             )
         except WorkspaceError as exc:
-            return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
+            return rt.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
         if audit_base_sha != merge_base_sha:
-            run = self.runtime.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
+            run = rt.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
 
         def _resolve_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
-            _, live_envelope, live_digest = self.compute_promotion_envelope_and_digest(
+            _, env, digest = self.compute_promotion_envelope_and_digest(
                 spec,
                 source_sha=cur_head,
-                target_sha=self.runtime.resolve_target_branch_sha(target_branch),
+                target_sha=rt.resolve_target_branch_sha(target_branch),
                 audit_base_sha=cur_base,
             )
-            return live_envelope, live_digest
+            return env, digest
 
         merge_base_hook = build_promotion_merge_base_hook(
-            self.runtime,
+            rt,
             spec=spec,
             wt_path=wt_path,
             source_branch=source_branch,
@@ -401,7 +405,7 @@ class PromotionCoordinator(PromotionEnvelope):
         )
         return converge_and_land_promotion(
             self,
-            runtime=self.runtime,
+            runtime=rt,
             convergence=self.convergence,
             merge_queue=self.merge_queue,
             spec=spec,
@@ -412,7 +416,7 @@ class PromotionCoordinator(PromotionEnvelope):
             unpromoted=unpromoted,
             envelope_spec=envelope_spec,
             promo_digest=promo_digest,
-            verify_cmd=self.runtime.resolve_verify_cmd(spec, stage="converge"),
+            verify_cmd=rt.resolve_verify_cmd(spec, stage="converge"),
             max_rounds=max_rounds,
             guard=guard,
             pre_commit_hook=merge_base_hook,
@@ -428,13 +432,19 @@ class PromotionCoordinator(PromotionEnvelope):
         stop_event: threading.Event | None = None,
     ) -> RunRecord:
         """Resume a Promotion Spec cleanly after a Promotion-level `BoundaryApprovalGrant`."""
-        return resume_promotion_after_boundary_approval(
-            self,
-            runtime=self.runtime,
-            convergence=self.convergence,
-            merge_queue=self.merge_queue,
-            spec=spec,
-            run=run,
-            initial_prev_head_sha=initial_prev_head_sha,
-            stop_event=stop_event,
-        )
+        try:
+            return resume_promotion_after_boundary_approval(
+                self,
+                runtime=self.runtime,
+                convergence=self.convergence,
+                merge_queue=self.merge_queue,
+                spec=spec,
+                run=run,
+                initial_prev_head_sha=initial_prev_head_sha,
+                stop_event=stop_event,
+            )
+        except WorkspaceError as exc:
+            latest = self.runtime.store.get_run(run.id) or run
+            return self.runtime.pause_cb(
+                spec, latest, str(exc), handoff_stage=HandoffStage.CONVERGE
+            )

@@ -1312,3 +1312,198 @@ def test_host_broken_status_never_triggers_llm_and_unknown_true_resolves_local_c
     assert len(runs2) == 1
     assert runs2[0].phase == RunPhase.MERGED
     assert "HB = 101" in _git(temp_repo, "show", "feat/host-bool:app/hb.py")
+
+
+def test_promotion_missing_prior_evidence_defers_boundary_resume_and_midflight_loss_pauses_cb(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Missing prior evidence holds boundary resume without consuming grant and pauses via CB."""
+    from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
+    from forgecruise.models import ControlIntentStatus
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.pr_spec_ids: list[str] = []
+
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            self.pr_spec_ids.append(kwargs["spec"].id)
+            return super().ensure_pull_request(**kwargs)
+
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/w1.py": "W1 = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/w2.py": "W2 = 2\n"}),
+            "FIX-003": MockScenario(initial_files={"app/u3.py": "U3 = 3\n"}),
+        }
+    )
+    cfg = load_config(temp_repo).model_copy(update={"max_concurrent_runs": 2})
+    host = _RecordingHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, host=host
+    )
+
+    # Wave 1: FIX-001 -> feat/reused-promo -> PROMOTE-001 -> main (merged & archived)
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reused-w1",
+        target_branch="feat/reused-promo",
+        base_branch="main",
+        allowed_paths=["app/w1.py"],
+    )
+    spec_store.mark_ready(s1.id)
+    assert engine.tick(spec_id=s1.id)[0].phase == RunPhase.MERGED
+
+    p1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="reused-promo-1",
+        target_branch="main",
+        promote_from="feat/reused-promo",
+        integration_review=False,
+    )
+    spec_store.mark_ready(p1.id)
+    assert engine.tick(spec_id=p1.id)[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    p1_merged = engine.approve_pr(p1.id, approver="lead")
+    assert p1_merged.phase == RunPhase.MERGED
+
+    # Wave 2: FIX-002 + out-of-band edit so PROMOTE-002 pauses at waivable Gate #2
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reused-w2",
+        target_branch="feat/reused-promo",
+        base_branch="main",
+        allowed_paths=["app/w2.py"],
+    )
+    spec_store.mark_ready(s2.id)
+    assert engine.tick(spec_id=s2.id)[0].phase == RunPhase.MERGED
+    _commit_on_branch(
+        temp_repo,
+        "feat/reused-promo",
+        {"scripts/extra_wave2.sh": "#!/bin/sh\necho wave2\n"},
+        "chore: out-of-band wave 2 script",
+    )
+
+    p2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="reused-promo-2",
+        target_branch="main",
+        promote_from="feat/reused-promo",
+        integration_review=False,
+    )
+    spec_store.mark_ready(p2.id)
+    host.pr_spec_ids.clear()
+    paused_p2 = engine.tick(spec_id=p2.id)[0]
+    assert paused_p2.phase == RunPhase.NEEDS_HUMAN
+    assert paused_p2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_p2.head_sha is not None
+    assert paused_p2.pr_number is None
+
+    # Queue approve-boundary intent for PROMOTE-002 and create an unrelated ready Spec FIX-003.
+    intent = engine.request_boundary_approval(
+        p2.id, run_id=paused_p2.id, expected_sha=paused_p2.head_sha
+    )
+    assert intent.status == ControlIntentStatus.PENDING
+
+    _git(temp_repo, "branch", "feat/unrelated", "main")
+    unrelated = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unrelated-ok",
+        target_branch="feat/unrelated",
+        base_branch="main",
+        allowed_paths=["app/u3.py"],
+    )
+    spec_store.mark_ready(unrelated.id)
+
+    # Simulate missing local RunPhase.MERGED evidence for prior Promotion PROMOTE-001.
+    with runtime_store._write_tx():  # noqa: SLF001
+        runtime_store._conn.execute(  # noqa: SLF001
+            "DELETE FROM runs WHERE id = ?", (p1_merged.id,)
+        )
+
+    # 1. Tick dispatches unrelated FIX-003, defers PROMOTE-002 visibly, and NEVER consumes grant!
+    tick_runs = engine.tick()
+    assert [r.spec_id for r in tick_runs] == [unrelated.id]
+    assert tick_runs[0].phase == RunPhase.MERGED
+    assert p2.id not in host.pr_spec_ids
+
+    kept_intent = runtime_store.get_intent(intent.id)
+    assert kept_intent is not None
+    assert kept_intent.status == ControlIntentStatus.PENDING
+    still_paused = runtime_store.get_run(paused_p2.id)
+    assert still_paused is not None
+    assert still_paused.phase == RunPhase.NEEDS_HUMAN
+    assert still_paused.boundary_approval is None
+
+    deferred_events = [
+        ev
+        for ev in runtime_store.list_events()
+        if ev.event_type == "scheduler.deferred" and ev.spec_id == p2.id
+    ]
+    assert len(deferred_events) == 1
+    assert p1.id in deferred_events[0].message
+    assert "feat/reused-promo -> main" in deferred_events[0].message
+    assert "reconcile" in deferred_events[0].message.lower()
+
+    # 2. Loss of local evidence between planning/claim and execution pauses via pause_cb, zero PR.
+    runtime_store.create_run(p1_merged)
+    plans, deferred = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=p2.id)
+    assert deferred == []
+    assert len(plans) == 1
+    assert plans[0].action == RESUME_AFTER_BOUNDARY_APPROVAL
+    claimed = engine.claim_spec_run(plans[0].spec, plan=plans[0])
+    assert claimed is not None
+    claimed_run, _lessons = claimed
+
+    # Delete PROMOTE-001 merged row during the TOCTOU window after claim and before execution!
+    with runtime_store._write_tx():  # noqa: SLF001
+        runtime_store._conn.execute(  # noqa: SLF001
+            "DELETE FROM runs WHERE id = ?", (p1_merged.id,)
+        )
+    paused_cb = engine.run_claimed_spec(plans[0].spec, claimed_run, plan=plans[0])
+    assert paused_cb.phase == RunPhase.NEEDS_HUMAN
+    assert paused_cb.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert p1.id in paused_cb.status_reason
+    assert "feat/reused-promo -> main" in paused_cb.status_reason
+    assert "reconcile" in paused_cb.status_reason.lower()
+    assert paused_cb.pr_number is None
+    assert p2.id not in host.pr_spec_ids
+
+    # 3. Also verify ordinary Promotion TOCTOU loss between planning/claim and execution!
+    runtime_store.create_run(p1_merged)
+    engine.retry_spec(p2.id)
+    ord_plans, ord_deferred = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=p2.id)
+    assert ord_deferred == []
+    assert len(ord_plans) == 1
+    assert ord_plans[0].action == "promotion"
+    ord_claimed = engine.claim_spec_run(ord_plans[0].spec, plan=ord_plans[0])
+    assert ord_claimed is not None
+    ord_run, _ = ord_claimed
+    with runtime_store._write_tx():  # noqa: SLF001
+        runtime_store._conn.execute(  # noqa: SLF001
+            "DELETE FROM runs WHERE id = ?", (p1_merged.id,)
+        )
+    ord_paused_cb = engine.run_claimed_spec(ord_plans[0].spec, ord_run, plan=ord_plans[0])
+    assert ord_paused_cb.phase == RunPhase.NEEDS_HUMAN
+    assert ord_paused_cb.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert p1.id in ord_paused_cb.status_reason
+    assert "feat/reused-promo -> main" in ord_paused_cb.status_reason
+    assert "reconcile" in ord_paused_cb.status_reason.lower()
+    assert ord_paused_cb.pr_number is None
+    assert p2.id not in host.pr_spec_ids
+
+    # 4. Restore PROMOTE-001 local merged evidence -> retry, re-approve boundary, and land cleanly.
+    runtime_store.create_run(p1_merged)
+    engine.retry_spec(p2.id)
+    paused_retry = engine.tick(spec_id=p2.id)[0]
+    assert paused_retry.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert paused_retry.head_sha is not None
+    engine.request_boundary_approval(
+        p2.id, run_id=paused_retry.id, expected_sha=paused_retry.head_sha
+    )
+    resumed_runs = engine.tick(spec_id=p2.id)
+    assert len(resumed_runs) == 1
+    assert resumed_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    merged_p2 = engine.approve_pr(p2.id, approver="lead")
+    assert merged_p2.phase == RunPhase.MERGED
+    assert (temp_repo / "app" / "w2.py").is_file()
+    assert (temp_repo / "scripts" / "extra_wave2.sh").is_file()

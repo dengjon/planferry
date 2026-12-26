@@ -516,6 +516,225 @@ def test_second_promotion_excludes_historical_members_and_passes_envelope_spec_t
         assert "pyproject.toml" not in rev_spec.authorized_protected_paths
 
 
+@pytest.mark.parametrize("promo_strategy", [MergeStrategy.MERGE, MergeStrategy.SQUASH])
+def test_promotion_missing_prior_merged_evidence_fails_closed_defers_and_restores(
+    temp_repo: Path,
+    tmp_path: Path,
+    runtime_store: RuntimeStore,
+    promo_strategy: MergeStrategy,
+) -> None:
+    """Missing/bad local merged proof for prior Promotion fails closed and defers visibly."""
+    from forgecruise.engine.promotion import find_missing_prior_promotion_evidence
+
+    _create_branch(temp_repo, "weekly/int")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "default_promotion_merge_strategy": promo_strategy,
+            "max_concurrent_runs": 2,
+        }
+    )
+    save_config(temp_repo, cfg)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/m1.py": "M1 = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/m2.py": "M2 = 2\n"}),
+            "FIX-003": MockScenario(initial_files={"app/unrelated.py": "U = 3\n"}),
+        }
+    )
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=runner)
+
+    # Wave 1: FIX-001 -> weekly/int -> PROMOTE-001 -> main (archived as MERGED)
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-one",
+        title="Wave 1 member",
+        target_branch="weekly/int",
+        allowed_paths=["app/m1.py"],
+        authorized_protected_paths=["pyproject.toml"],
+    )
+    spec_store.mark_ready(s1.id)
+    assert engine.tick(spec_id=s1.id)[0].phase == RunPhase.MERGED
+
+    p1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-one",
+        title="Promote wave 1",
+        target_branch="main",
+        promote_from="weekly/int",
+        spec_review=False,
+    )
+    spec_store.mark_ready(p1.id)
+    p1_run = engine.tick(spec_id=p1.id)[0]
+    assert p1_run.phase == RunPhase.MERGED
+    assert p1_run.head_sha is not None and p1_run.merge_sha is not None
+
+    # Wave 2: FIX-002 -> weekly/int, PROMOTE-002 ready, plus unrelated FIX-003 -> main
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-two",
+        title="Wave 2 member",
+        target_branch="weekly/int",
+        allowed_paths=["app/m2.py"],
+    )
+    spec_store.mark_ready(s2.id)
+    assert engine.tick(spec_id=s2.id)[0].phase == RunPhase.MERGED
+
+    p2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-two",
+        title="Promote wave 2",
+        target_branch="main",
+        promote_from="weekly/int",
+        spec_review=False,
+    )
+    spec_store.mark_ready(p2.id)
+    unrelated = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unrelated-main",
+        title="Unrelated main fix",
+        target_branch="main",
+        allowed_paths=["app/unrelated.py"],
+    )
+    spec_store.mark_ready(unrelated.id)
+
+    # Fresh DB: archived PROMOTE-001 has no local RunPhase.MERGED row.
+    class _CountingHost(LocalGitAdapter):
+        def __init__(self, repo: Path, st: RuntimeStore) -> None:
+            super().__init__(repo, st)
+            self.pr_spec_ids: list[str] = []
+
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            self.pr_spec_ids.append(kwargs["spec"].id)
+            return super().ensure_pull_request(**kwargs)
+
+    with RuntimeStore(tmp_path / f"fresh-{promo_strategy.value}.db") as fresh_store:
+        host = _CountingHost(temp_repo, fresh_store)
+        fresh_runner = MockRunner(runner.scenarios)
+        fresh_engine, _, _, _ = _make_engine(
+            temp_repo, fresh_store, cfg=cfg, runner=fresh_runner, host=host
+        )
+        all_specs = spec_store.list_specs(include_archived=True)
+        main_sha = _git(temp_repo, "rev-parse", "main")
+
+        # 1. Single read-only helper + _prior_promoted_source_heads fail closed with remedy.
+        missing_reason = find_missing_prior_promotion_evidence(
+            fresh_engine.runtime, "weekly/int", "main", all_specs
+        )
+        assert missing_reason is not None
+        assert p1.id in missing_reason
+        assert "weekly/int -> main" in missing_reason
+        assert "reconcile" in missing_reason.lower()
+
+        with pytest.raises(WorkspaceError) as exc_info:
+            fresh_engine.promotion._prior_promoted_source_heads(
+                "weekly/int", "main", all_specs, target_sha=main_sha
+            )
+        assert p1.id in str(exc_info.value)
+        assert "weekly/int -> main" in str(exc_info.value)
+        assert "reconcile" in str(exc_info.value).lower()
+
+        # is_promotion_drained keeps pure bool contract (returns False, does not raise).
+        assert fresh_engine._is_promotion_drained(p2, all_specs) is False
+
+        # 2. Planner defers PROMOTE-002 visibly without DB run writes or blocking FIX-003.
+        plans, deferred = fresh_engine.planner.select_dispatchable_plans(max_slots=4)
+        assert [p.spec.id for p in plans] == [unrelated.id]
+        assert any(
+            sid == p2.id
+            and p1.id in reason
+            and "weekly/int -> main" in reason
+            and "reconcile" in reason.lower()
+            for sid, reason in deferred
+        )
+        assert fresh_store.list_runs() == []
+        assert fresh_store.list_events() == []
+
+        # Full tick dispatches unrelated FIX-003 cleanly, skips PROMOTE-002, emits event.
+        runs = fresh_engine.tick()
+        assert [r.spec_id for r in runs] == [unrelated.id]
+        assert runs[0].phase == RunPhase.MERGED
+        assert p2.id not in host.pr_spec_ids
+        assert fresh_store.list_runs(spec_id=p2.id) == []
+        deferred_events = [
+            ev
+            for ev in fresh_store.list_events()
+            if ev.event_type == "scheduler.deferred" and ev.spec_id == p2.id
+        ]
+        assert len(deferred_events) == 1
+        assert p1.id in deferred_events[0].message
+        assert "weekly/int -> main" in deferred_events[0].message
+
+        # 3. Direct execution bypassing planning pauses via circuit breaker (pause_cb), zero PR.
+        direct_run = fresh_engine.execute_promotion(p2)
+        assert direct_run.phase == RunPhase.NEEDS_HUMAN
+        assert direct_run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert p1.id in direct_run.status_reason
+        assert "weekly/int -> main" in direct_run.status_reason
+        assert "reconcile" in direct_run.status_reason.lower()
+        assert direct_run.pr_number is None
+        assert p2.id not in host.pr_spec_ids
+        fresh_engine.retry_spec(p2.id)
+
+        # 4. Bad local proof (invalid head_sha and non-ancestor SHAs) still fails closed.
+        bad_sha_run = fresh_store.create_run(
+            RunRecord(
+                id="run-bad-sha",
+                spec_id=p1.id,
+                phase=RunPhase.MERGED,
+                branch_name="weekly/int",
+                target_branch="main",
+                head_sha="not-a-valid-sha",
+                merge_sha=p1_run.merge_sha,
+            )
+        )
+        with pytest.raises(WorkspaceError, match=f"Missing prior Promotion head for {p1.id}"):
+            fresh_engine.promotion._prior_promoted_source_heads(
+                "weekly/int", "main", all_specs, target_sha=main_sha
+            )
+        assert fresh_engine._is_promotion_drained(p2, all_specs) is False
+
+        # Replace with syntactically valid 40-hex SHAs that fail ancestry against main.
+        _create_branch(temp_repo, "feat/unmerged-side")
+        unmerged_sha = _commit_on_branch(
+            temp_repo, "feat/unmerged-side", "app/side.py", "SIDE = 1\n", "chore: side"
+        )
+        fresh_store.update_run(
+            bad_sha_run.model_copy(update={"head_sha": unmerged_sha, "merge_sha": unmerged_sha})
+        )
+        with pytest.raises(WorkspaceError, match=f"Cannot confirm prior Promotion {p1.id}"):
+            fresh_engine.promotion._prior_promoted_source_heads(
+                "weekly/int", "main", all_specs, target_sha=main_sha
+            )
+        assert fresh_engine._is_promotion_drained(p2, all_specs) is False
+
+        # 5. Restoration once valid local RunPhase.MERGED evidence for PROMOTE-001 is present.
+        fresh_store.update_run(
+            bad_sha_run.model_copy(
+                update={"head_sha": p1_run.head_sha, "merge_sha": p1_run.merge_sha}
+            )
+        )
+        assert (
+            find_missing_prior_promotion_evidence(
+                fresh_engine.runtime, "weekly/int", "main", all_specs
+            )
+            is None
+        )
+        assert fresh_engine._is_promotion_drained(p2, all_specs) is True
+
+        fresh_runner.review_calls.clear()
+        restored_runs = fresh_engine.tick(spec_id=p2.id)
+        assert len(restored_runs) == 1
+        assert restored_runs[0].phase == RunPhase.MERGED
+        assert [call.review_mode for call in fresh_runner.review_calls] == [
+            fc_models.ReviewMode.DISCOVERY
+        ]
+        for call in fresh_runner.review_calls:
+            assert "app/m2.py" in call.spec.allowed_paths
+            assert "app/m1.py" not in call.spec.allowed_paths
+            assert "pyproject.toml" not in call.spec.authorized_protected_paths
+
+
 # ---------------------------------------------------------------------------
 # (d) RunPhase.HANDED_OFF, Phase 1b->1c pickup, verified-PR resume, non-mutating review gate
 # ---------------------------------------------------------------------------
