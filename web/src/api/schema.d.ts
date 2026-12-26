@@ -680,8 +680,6 @@ export interface components {
             /** Changed Files */
             changed_files?: string[];
             diff_stats?: components["schemas"]["DiffBudgetStats"];
-            /** Dot Typo Roots */
-            dot_typo_roots?: string[];
             /** File Statuses */
             file_statuses?: components["schemas"]["ChangedFileStatus"][];
             /** Modified Or Deleted Test Files */

@@ -1780,7 +1780,6 @@ def cmd_check_paths(
             ),
             ("Added test files:", boundary.added_test_files),
             ("[yellow]Advisory outside allowed_paths:[/yellow]", boundary.advisory_outside_allowed),
-            ("[yellow]Suspected dot-typo roots:[/yellow]", boundary.dot_typo_roots),
         ):
             if items:
                 out_console.print(f"  {label} {rich_escape(redact_text(', '.join(items)))}")

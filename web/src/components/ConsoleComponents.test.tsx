@@ -927,7 +927,6 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
         verification_control_files: ["pytest.ini"],
         modified_or_deleted_test_files: ["tests/unit/test_auth.py"],
         advisory_outside_allowed: ["docs/architecture.md"],
-        dot_typo_roots: [".github_typo/"],
         diff_stats: {
           files_changed: 30,
           insertions: 1400,
@@ -1063,7 +1062,6 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     expect(within(telemetry).getByText(/Verification control \(1\) · Detected/)).toBeInTheDocument();
     expect(within(telemetry).getByText(/Modified\/deleted tests \(1\) · Detected/)).toBeInTheDocument();
     expect(within(telemetry).getByText(/Advisory outside allowed \(1\) · Detected/)).toBeInTheDocument();
-    expect(within(telemetry).getByText(/Dot-typo roots \(1\) · Detected/)).toBeInTheDocument();
     // Stale Gate #2 badge & approve-boundary CLI cleared once resumed
     expect(screen.queryByText("Path Boundary Violation")).not.toBeInTheDocument();
     expect(screen.queryByText(/approve-boundary/)).not.toBeInTheDocument();

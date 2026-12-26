@@ -1089,48 +1089,6 @@ def _status_code_to_change_kind(status_code: str) -> FileChangeKind:
     return FileChangeKind.MODIFIED
 
 
-def detect_dot_typo_roots(
-    worktree_path: Path,
-    base_sha: str,
-    file_statuses: list[ChangedFileStatus],
-    *,
-    git_bin: str = "git",
-    timeout_sec: float = 120.0,
-) -> list[str]:
-    """Flag ONLY newly introduced undotted counterparts of tracked dotted top-level roots."""
-    cleaned_base = base_sha.strip()
-    if not cleaned_base or cleaned_base.startswith("-") or not file_statuses:
-        return []
-    proc = _run_git_hardened(
-        ["ls-tree", "-d", "-z", "--name-only", cleaned_base],
-        cwd=worktree_path,
-        git_bin=git_bin,
-        timeout_sec=timeout_sec,
-        check=True,
-    )
-    tracked_dirs = [item for item in proc.stdout.split("\x00") if item]
-    tracked_lower = {item.casefold() for item in tracked_dirs}
-    candidate_undotted_lower = {
-        item[1:].casefold()
-        for item in tracked_dirs
-        if item.startswith(".") and len(item) > 1 and item[1:].casefold() not in tracked_lower
-    }
-    if not candidate_undotted_lower:
-        return []
-
-    flagged: set[str] = set()
-    for entry in file_statuses:
-        if entry.change_kind != FileChangeKind.ADDED:
-            continue
-        norm = _normalize_repo_rel_path(entry.path)
-        if "/" not in norm:
-            continue
-        top = norm.split("/", 1)[0]
-        if not top.startswith(".") and top.casefold() in candidate_undotted_lower:
-            flagged.add(f"{top}/")
-    return sorted(flagged)
-
-
 def _lookup_pinned_blob(
     worktree_path: Path,
     ref: str,
@@ -1361,7 +1319,6 @@ def evaluate_path_boundaries(
     file_statuses: list[ChangedFileStatus] | None = None,
     boundary_policy: BoundaryPolicyConfig | None = None,
     verified_literal_paths: set[str] | frozenset[str] | None = None,
-    dot_typo_roots: list[str] | None = None,
     diff_stats: DiffBudgetStats | None = None,
     nonwaivable_reasons: list[BoundaryNonWaivableReason] | None = None,
 ) -> PathBoundaryCheck:
@@ -1501,7 +1458,6 @@ def evaluate_path_boundaries(
         added_test_files=added_test_files,
         modified_or_deleted_test_files=modified_or_deleted_test_files,
         verification_control_files=verification_control_files,
-        dot_typo_roots=sorted(set(dot_typo_roots or ())),
         diff_stats=effective_stats,
         nonwaivable_reasons=ordered_nonwaivable,
     )
@@ -3125,21 +3081,6 @@ class GitWorktreeSandbox:
             max_lines_warning=max_lines,
         )
 
-    def detect_dot_typo_roots(
-        self,
-        worktree_path: Path,
-        base_sha: str,
-        file_statuses: list[ChangedFileStatus],
-    ) -> list[str]:
-        """Flag ONLY newly introduced undotted counterparts of tracked dotted top-level roots."""
-        return detect_dot_typo_roots(
-            worktree_path,
-            base_sha,
-            file_statuses,
-            git_bin=self.git_bin,
-            timeout_sec=self.git_timeout_sec,
-        )
-
     def snapshot_path_blobs(
         self,
         worktree_path: Path,
@@ -3453,7 +3394,6 @@ class GitWorktreeSandbox:
                 )
                 verified_literal -= dirty_vs_head
 
-        dot_typo_roots = self.detect_dot_typo_roots(worktree_path, base_sha, file_statuses)
         diff_stats = self._compute_diff_budget_stats(
             worktree_path, base_sha, raw_untracked, len(file_statuses)
         )
@@ -3509,7 +3449,6 @@ class GitWorktreeSandbox:
             file_statuses=file_statuses,
             boundary_policy=self.boundary_policy,
             verified_literal_paths=verified_literal,
-            dot_typo_roots=dot_typo_roots,
             diff_stats=diff_stats,
             nonwaivable_reasons=sorted(nonwaivable, key=lambda r: r.value),
         )
@@ -3553,7 +3492,6 @@ class GitWorktreeSandbox:
             added_test_files=base_check.added_test_files,
             modified_or_deleted_test_files=base_check.modified_or_deleted_test_files,
             verification_control_files=base_check.verification_control_files,
-            dot_typo_roots=base_check.dot_typo_roots,
             diff_stats=base_check.diff_stats,
             nonwaivable_reasons=merged_nonwaivable,
         )

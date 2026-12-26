@@ -715,9 +715,7 @@ class EngineRuntime:
                 + merged.advisory_outside_allowed
             )
         )
-        new_warning = bool(set(merged.dot_typo_roots) - set(source.dot_typo_roots)) or (
-            merged.diff_stats.exceeds_budget and not source.diff_stats.exceeds_budget
-        )
+        new_warning = merged.diff_stats.exceeds_budget and not source.diff_stats.exceeds_budget
         if not new_warning:
             before = self._snapshot_tree_entries(checkout, trial.target_sha, paths)
             after = self._snapshot_tree_entries(checkout, trial.checkout_sha, paths)

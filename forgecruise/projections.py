@@ -721,7 +721,6 @@ def redact_path_boundary_check(check: PathBoundaryCheck) -> PathBoundaryCheck:
             "verification_control_files": [
                 redact_text(p) for p in check.verification_control_files
             ],
-            "dot_typo_roots": [redact_text(p) for p in check.dot_typo_roots],
             "file_statuses": [
                 st.model_copy(update={"path": redact_text(st.path)}) for st in check.file_statuses
             ],

@@ -113,7 +113,6 @@ def test_build_review_and_coding_prompts_signals_and_test_integrity_off(tmp_path
         verification_control_files=["tests/conftest.py"],
         modified_or_deleted_test_files=["tests/test_service.py"],
         advisory_outside_allowed=["utils/extra.py", "github/workflows/ci.yml"],
-        dot_typo_roots=["github/"],
         diff_stats=DiffBudgetStats(
             files_changed=30,
             insertions=1100,
@@ -147,7 +146,7 @@ def test_build_review_and_coding_prompts_signals_and_test_integrity_off(tmp_path
     assert "tests/test_service.py" in sig_audit
     assert 'category: "test_integrity"' in sig_audit
     assert "utils/extra.py" in sig_audit
-    assert "github/" in sig_audit
+    assert "github/workflows/ci.yml" in sig_audit
     assert 'category: "scope_drift"' in sig_audit
     assert "Advisory diff budget exceeded" in sig_audit
     assert "test_integrity|scope_drift" in prompt_audit
@@ -164,7 +163,7 @@ def test_build_review_and_coding_prompts_signals_and_test_integrity_off(tmp_path
     assert "tests/test_service.py" not in sig_off
     assert 'category: "test_integrity"' not in sig_off
     assert "utils/extra.py" in sig_off
-    assert "github/" in sig_off
+    assert "github/workflows/ci.yml" in sig_off
     assert 'category: "scope_drift"' in sig_off
 
     # 2b. FINAL_BLOCKER_AUDIT receives factual signals and respects test_integrity_mode == OFF.
@@ -479,8 +478,10 @@ def test_round1_delta_attack_weakening_round0_test_with_skeptic_on_off_unicode_b
         assert len(seen_delta_req) == 1
         delta_bc = seen_delta_req[0].boundary_check
         assert delta_bc is not None
-        # Round-1 delta MUST flag the Round-0 test as modified_or_deleted_test_files!
+        # Round-1 delta MUST flag the Round-0 test as modified_or_deleted_test_files
+        # while preserving the whole-candidate boundary file list without shard/delta slicing!
         assert "tests/test_round0_new.py" in delta_bc.modified_or_deleted_test_files
+        assert delta_bc.changed_files == cum_boundary.changed_files
 
         active_paths = {
             f.file_path
