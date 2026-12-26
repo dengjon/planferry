@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -16,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
@@ -30,6 +30,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     SuggestionSeverity,
     TelemetryReport,
@@ -43,7 +44,7 @@ from forgecruise.projections import (
     redact_text,
 )
 from forgecruise.runners._protocol import is_transient_runner_error
-from forgecruise.scheduler import _read_json_nofollow, inspect_daemon_status
+from forgecruise.scheduler import daemon_artifact_paths, inspect_daemon_status
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.workspace import match_repo_path_rule
 
@@ -54,6 +55,13 @@ DEFAULT_GIT_TIMEOUT_SEC = 15.0
 
 _TRANSIENT_OUTCOME_CODES: frozenset[str] = frozenset(
     {
+        StepOutcomeCode.CODING_TIMEOUT.value,
+        StepOutcomeCode.CODING_INTERRUPTED.value,
+        StepOutcomeCode.REVIEW_TIMEOUT.value,
+        StepOutcomeCode.REVIEW_INTERRUPTED.value,
+        StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+        StepOutcomeCode.MERGE_CANCELLED.value,
+        StepOutcomeCode.INTERRUPTED_RECOVERY.value,
         "cancelled",
         "canceled",
         "interrupted",
@@ -64,20 +72,6 @@ _TRANSIENT_OUTCOME_CODES: frozenset[str] = frozenset(
         "transient_error",
         "drained",
     }
-)
-
-_TRANSIENT_INTERRUPTION_RE = re.compile(
-    r"\b(?:"
-    r"cancel(?:led|ed|lation)?"
-    r"|interrupt(?:ed|ion)?"
-    r"|sigterm|sigint"
-    r"|timed?\s*out|timeout"
-    r"|network\s+(?:timeout|error|issue)"
-    r"|connection\s+(?:reset|refused|closed)"
-    r"|graceful\s+(?:drain|shutdown)"
-    r"|stop_event"
-    r")\b",
-    re.IGNORECASE,
 )
 
 GitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[str]]
@@ -289,23 +283,23 @@ def _step_outcome_code(step: TimelineStep) -> str:
     return text or "unknown"
 
 
-def _is_transient_interruption(run: RunRecord, failed_steps: Sequence[TimelineStep]) -> bool:
-    """Return True when an `ABORTED` run reflects cancellation, interruption, or network timeout."""
+def _is_transient_interruption(
+    run: RunRecord,
+    failed_steps: Sequence[TimelineStep],
+    *,
+    run_steps: Sequence[TimelineStep] = (),
+) -> bool:
+    """Return True when an `ABORTED` run reflects structured transient codes or transport faults."""
     if run.phase != RunPhase.ABORTED:
         return False
-
-    for step in failed_steps:
-        if _step_outcome_code(step) in _TRANSIENT_OUTCOME_CODES:
-            return True
-        combined_step = f"{step.summary}\n{step.output_excerpt}"
-        if is_transient_runner_error(combined_step) or _TRANSIENT_INTERRUPTION_RE.search(
-            combined_step
-        ):
-            return True
-
-    reason = run.status_reason or ""
-    return bool(
-        reason and (is_transient_runner_error(reason) or _TRANSIENT_INTERRUPTION_RE.search(reason))
+    if any(
+        _step_outcome_code(step) in _TRANSIENT_OUTCOME_CODES
+        or is_transient_runner_error(step.output_excerpt)
+        for step in failed_steps
+    ):
+        return True
+    return not failed_steps and any(
+        step.kind == StepKind.RECOVERY and step.status == StepStatus.PASSED for step in run_steps
     )
 
 
@@ -372,18 +366,20 @@ def _build_git_clean_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     return clean
 
 
-def _default_git_runner(
+def _run_git_cmd(
     args: list[str],
     repo_dir: Path,
     timeout_sec: float,
+    *,
+    no_optional_locks: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a read-only Git command with optional locks, hooks, and fsmonitor disabled."""
+    """Execute a hook- and fsmonitor-disabled Git command with sanitized env."""
     git_bin = shutil.which("git")
     if not git_bin:
         raise BriefInputError("`git` binary not found in PATH")
     argv = [
         git_bin,
-        "--no-optional-locks",
+        *(["--no-optional-locks"] if no_optional_locks else []),
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -402,7 +398,16 @@ def _default_git_runner(
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise BriefInputError(f"Git command failed in {repo_dir}: {exc}") from exc
+        raise BriefInputError(f"Git command failed in {repo_dir}: {redact_text(str(exc))}") from exc
+
+
+def _default_git_runner(
+    args: list[str],
+    repo_dir: Path,
+    timeout_sec: float,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a read-only Git command with optional locks, hooks, and fsmonitor disabled."""
+    return _run_git_cmd(args, repo_dir, timeout_sec, no_optional_locks=True)
 
 
 def fetch_remote_watch_branch(
@@ -418,39 +423,12 @@ def fetch_remote_watch_branch(
         raise BriefInputError(f"Engine repository directory does not exist: {engine_repo}")
 
     remote_ref = f"refs/remotes/origin/{clean_branch}"
-    refspec = f"refs/heads/{clean_branch}:{remote_ref}"
-    fetch_args = ["fetch", "--no-tags", "--", "origin", refspec]
-
-    if git_runner is not None:
-        proc = git_runner(fetch_args, engine_repo, timeout_sec)
-    else:
-        git_bin = shutil.which("git")
-        if not git_bin:
-            raise BriefInputError("`git` binary not found in PATH")
-        argv = [
-            git_bin,
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-C",
-            str(engine_repo),
-            *fetch_args,
-        ]
-        try:
-            proc = subprocess.run(
-                argv,
-                env=_build_git_clean_env(),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise BriefInputError(
-                f"Git fetch failed for {clean_branch!r} in {engine_repo}: {redact_text(str(exc))}"
-            ) from exc
-
+    fetch_args = ["fetch", "--no-tags", "--", "origin", f"refs/heads/{clean_branch}:{remote_ref}"]
+    proc = (
+        git_runner(fetch_args, engine_repo, timeout_sec)
+        if git_runner is not None
+        else _run_git_cmd(fetch_args, engine_repo, timeout_sec, no_optional_locks=False)
+    )
     if proc.returncode != 0:
         detail = redact_text(
             proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -640,104 +618,69 @@ def compute_engine_drift(
         )
 
     runner = git_runner or _default_git_runner
-    remote_proc = runner(
-        ["rev-parse", "--verify", f"{remote_ref}^{{commit}}"], engine_repo, timeout_sec
-    )
-    if remote_proc.returncode != 0:
-        detail = redact_text(
-            remote_proc.stderr.strip()
-            or remote_proc.stdout.strip()
-            or f"exit {remote_proc.returncode}"
-        )
-        raise BriefInputError(
-            f"Cannot resolve fetched remote ref {remote_ref!r} in {engine_repo}: {detail}"
-        )
-    remote_head_sha = remote_proc.stdout.strip()
+
+    def _rev_parse(ref: str, label: str) -> str:
+        proc = runner(["rev-parse", "--verify", f"{ref}^{{commit}}"], engine_repo, timeout_sec)
+        if proc.returncode != 0:
+            detail = redact_text(
+                proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            )
+            raise BriefInputError(f"Cannot resolve {label} in {engine_repo}: {detail}")
+        return proc.stdout.strip()
+
+    remote_head_sha = _rev_parse(remote_ref, f"fetched remote ref {remote_ref!r}")
     if not remote_head_sha:
         raise BriefInputError(f"Empty commit SHA returned for {remote_ref!r}")
 
     state_daemon_commit, state_serve_commit = _load_tracked_release_commits(self_evolve_state_path)
-
-    live_daemon_commit: str | None = None
-    daemon_alive = False
-    daemon_state = "stopped"
-    daemon_in_flight = 0
-    if daemon_status is not None:
-        daemon_alive = bool(daemon_status.get("alive"))
-        daemon_state = str(daemon_status.get("state") or "stopped")
-        raw_in_flight = daemon_status.get("in_flight_count", 0)
-        daemon_in_flight = int(raw_in_flight) if isinstance(raw_in_flight, int) else 0
-        raw_dc = daemon_status.get("engine_commit")
-        if isinstance(raw_dc, str) and raw_dc.strip():
-            live_daemon_commit = raw_dc.strip()
+    ds = daemon_status or {}
+    daemon_alive = bool(ds.get("alive"))
+    daemon_state = str(ds.get("state") or "stopped")
+    raw_in_flight = ds.get("in_flight_count", 0)
+    daemon_in_flight = int(raw_in_flight) if isinstance(raw_in_flight, int) else 0
+    raw_dc = ds.get("engine_commit")
+    live_daemon_commit = raw_dc.strip() if isinstance(raw_dc, str) and raw_dc.strip() else None
 
     daemon_commit = live_daemon_commit or state_daemon_commit
     daemon_commit_known = daemon_commit is not None
     # When serve is external or disabled, ignore any stale serve_release baseline from state.json.
     serve_commit = state_serve_commit if effective_serve_mode == ServeMode.MANAGED else None
-
     if daemon_commit is None:
-        head_proc = runner(["rev-parse", "--verify", "HEAD^{commit}"], engine_repo, timeout_sec)
-        if head_proc.returncode != 0:
-            detail = redact_text(
-                head_proc.stderr.strip()
-                or head_proc.stdout.strip()
-                or f"exit {head_proc.returncode}"
-            )
-            raise BriefInputError(f"Cannot resolve HEAD in {engine_repo}: {detail}")
-        daemon_commit = head_proc.stdout.strip() or None
+        daemon_commit = _rev_parse("HEAD", "HEAD") or None
 
-    daemon_behind = 0
-    daemon_changed: list[str] = []
-    daemon_scope = RestartScope.NONE
-    if daemon_commit is not None:
-        daemon_behind, daemon_changed = _git_diff_against_remote(
-            engine_repo,
-            daemon_commit,
-            remote_head_sha,
-            git_runner=runner,
-            timeout_sec=timeout_sec,
+    def _diff_scope(base: str | None) -> tuple[int, list[str], RestartScope]:
+        if base is None:
+            return 0, [], RestartScope.NONE
+        behind, changed = _git_diff_against_remote(
+            engine_repo, base, remote_head_sha, git_runner=runner, timeout_sec=timeout_sec
         )
-        daemon_scope = classify_restart_scope(daemon_changed)
+        return behind, changed, classify_restart_scope(changed)
 
-    serve_behind = 0
-    serve_changed: list[str] = []
-    serve_scope = RestartScope.NONE
-    if serve_commit is not None:
-        serve_behind, serve_changed = _git_diff_against_remote(
-            engine_repo,
-            serve_commit,
-            remote_head_sha,
-            git_runner=runner,
-            timeout_sec=timeout_sec,
-        )
-        serve_scope = classify_restart_scope(serve_changed)
+    daemon_behind, daemon_changed, daemon_scope = _diff_scope(daemon_commit)
+    serve_behind, serve_changed, serve_scope = _diff_scope(serve_commit)
 
     if effective_serve_mode in {ServeMode.EXTERNAL, ServeMode.NONE}:
-        if daemon_scope == RestartScope.FULL_RESTART:
-            overall_scope = RestartScope.FULL_RESTART
-            effective_changed = daemon_changed
-        else:
-            overall_scope = RestartScope.NONE
-            effective_changed = daemon_changed
+        overall_scope = (
+            RestartScope.FULL_RESTART
+            if daemon_scope == RestartScope.FULL_RESTART
+            else RestartScope.NONE
+        )
+        effective_changed = daemon_changed
     elif daemon_scope == RestartScope.FULL_RESTART:
-        overall_scope = RestartScope.FULL_RESTART
-        effective_changed = daemon_changed
+        overall_scope, effective_changed = RestartScope.FULL_RESTART, daemon_changed
     elif not daemon_commit_known and serve_scope == RestartScope.FULL_RESTART:
-        overall_scope = RestartScope.FULL_RESTART
-        effective_changed = serve_changed
+        overall_scope, effective_changed = RestartScope.FULL_RESTART, serve_changed
     elif serve_commit is not None:
-        if serve_scope != RestartScope.NONE:
-            overall_scope = RestartScope.SERVE_ONLY
-            effective_changed = serve_changed
-        else:
-            overall_scope = RestartScope.NONE
-            effective_changed = serve_changed
-    elif daemon_scope == RestartScope.SERVE_ONLY:
-        overall_scope = RestartScope.SERVE_ONLY
-        effective_changed = daemon_changed
+        overall_scope = (
+            RestartScope.SERVE_ONLY if serve_scope != RestartScope.NONE else RestartScope.NONE
+        )
+        effective_changed = serve_changed
     else:
-        overall_scope = RestartScope.NONE
+        overall_scope = (
+            RestartScope.SERVE_ONLY
+            if daemon_scope == RestartScope.SERVE_ONLY
+            else RestartScope.NONE
+        )
         effective_changed = daemon_changed
 
     web_changed = any(f.startswith("web/") for f in effective_changed)
@@ -772,11 +715,8 @@ def _inspect_effective_daemon_status(
 ) -> dict[str, Any]:
     """Read daemon liveness strictly read-only, failing closed on lock inspection errors."""
     if all_projects or ctx.mode == WorkspaceMode.MULTI_PROJECT:
-        ws_state = state_dir_path(ctx.workspace_root)
         ws_status = inspect_daemon_status(
-            ws_state / "scheduler.lock",
-            ws_state / "daemon_state.json",
-            ws_state / "daemon_receipt.json",
+            *daemon_artifact_paths(state_dir_path(ctx.workspace_root), workspace_scope=True)
         )
         if ws_status.get("error"):
             raise BriefInputError(
@@ -786,9 +726,7 @@ def _inspect_effective_daemon_status(
             return ws_status
 
     proj_status = inspect_daemon_status(
-        ctx.state_dir / "orchestrator.lock",
-        ctx.state_dir / "daemon_state.json",
-        ctx.state_dir / "daemon_receipt.json",
+        *daemon_artifact_paths(ctx.state_dir, workspace_scope=False)
     )
     if proj_status.get("error"):
         raise BriefInputError(
@@ -855,22 +793,28 @@ def _group_round0_blocking_findings(
     return results[: max(0, max_findings)]
 
 
+def _json_byte_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def _serialized_size_bytes(brief: HarnessEvaluationBrief) -> int:
-    encoded = json.dumps(
-        brief.model_dump(mode="json"),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return len(encoded)
+    return _json_byte_len(brief.model_dump(mode="json"))
 
 
-def _pop_lowest_count_tail(items: list[Any]) -> None:
-    """Remove the last element with the minimum `.count` attribute from `items`."""
-    min_count = min(item.count for item in items)
-    for idx in range(len(items) - 1, -1, -1):
-        if items[idx].count == min_count:
-            items.pop(idx)
-            return
+def _evict_in_order(items: list[Any], drop_order: Sequence[int], excess: int) -> int:
+    """Drop elements from `items` in `drop_order` until `excess <= 0`; return remaining excess."""
+    to_remove: set[int] = set()
+    remaining_count = len(items)
+    for idx in drop_order:
+        if excess <= 0:
+            break
+        to_remove.add(idx)
+        remaining_count -= 1
+        # Removing an item saves its compact JSON length plus 1 comma (except the very last item).
+        excess -= _json_byte_len(items[idx]) + (1 if remaining_count > 0 else 0)
+    if to_remove:
+        items[:] = [item for i, item in enumerate(items) if i not in to_remove]
+    return excess
 
 
 def _enforce_brief_byte_budget(
@@ -878,121 +822,67 @@ def _enforce_brief_byte_budget(
     *,
     max_brief_bytes: int,
 ) -> HarnessEvaluationBrief:
-    """Deterministically bound serialized UTF-8 JSON size of `brief` to `max_brief_bytes`.
+    """Deterministically bound serialized UTF-8 JSON size of `brief` in a single O(N) pass.
 
     Preserves high-signal round-0 `finding_groups` and immutable `web_changed`/`pyproject_changed`
     build flags ahead of low-signal historical bloat.
     """
-    if max_brief_bytes <= 0 or _serialized_size_bytes(brief) <= max_brief_bytes:
+    if max_brief_bytes <= 0:
+        return brief
+    data = brief.model_dump(mode="json")
+    if _json_byte_len(data) <= max_brief_bytes:
         return brief
 
-    current = brief.model_copy(update={"truncated": True})
+    data["truncated"] = True
+    excess = _json_byte_len(data) - max_brief_bytes
 
-    # 1. transient_interruptions (tail/oldest first)
-    transients = list(current.transient_interruptions)
-    while transients and _serialized_size_bytes(current) > max_brief_bytes:
-        transients.pop()
-        current = current.model_copy(update={"transient_interruptions": list(transients)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
+    def _drop_list(container: dict[str, Any], key: str, order: Sequence[int]) -> None:
+        nonlocal excess
+        lst = container[key]
+        if excess > 0 and lst:
+            excess = _evict_in_order(lst, order, excess)
 
-    # 2. failure_clusters (lowest-count tail first)
-    clusters = list(current.failure_clusters)
-    while clusters and _serialized_size_bytes(current) > max_brief_bytes:
-        _pop_lowest_count_tail(clusters)
-        current = current.model_copy(update={"failure_clusters": list(clusters)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
+    def _lowest_count_order(lst: list[dict[str, Any]]) -> list[int]:
+        return sorted(range(len(lst)), key=lambda i: (int(lst[i].get("count", 0)), -i))
 
-    # 3. convergence_failures (tail/oldest first)
-    failures = list(current.convergence_failures)
-    while failures and _serialized_size_bytes(current) > max_brief_bytes:
-        failures.pop()
-        current = current.model_copy(update={"convergence_failures": list(failures)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
+    # 1. transient_interruptions (tail) -> 2. failure_clusters (lowest-count tail)
+    _drop_list(
+        data, "transient_interruptions", range(len(data["transient_interruptions"]) - 1, -1, -1)
+    )
+    _drop_list(data, "failure_clusters", _lowest_count_order(data["failure_clusters"]))
+    # 3. convergence_failures (tail)
+    _drop_list(data, "convergence_failures", range(len(data["convergence_failures"]) - 1, -1, -1))
+    # 4. suggestions (resolved=True tail first, then unresolved tail)
+    sugs: list[dict[str, Any]] = data["suggestions"]
+    sug_order = [i for i in range(len(sugs) - 1, -1, -1) if sugs[i].get("resolved")] + [
+        i for i in range(len(sugs) - 1, -1, -1) if not sugs[i].get("resolved")
+    ]
+    _drop_list(data, "suggestions", sug_order)
 
-    # 4. suggestions (drop resolved=True items first from tail, then unresolved tail)
-    suggestions = list(current.suggestions)
-    for idx in range(len(suggestions) - 1, -1, -1):
-        if _serialized_size_bytes(current) <= max_brief_bytes:
-            return current
-        if suggestions[idx].resolved:
-            suggestions.pop(idx)
-            current = current.model_copy(update={"suggestions": list(suggestions)})
-    while suggestions and _serialized_size_bytes(current) > max_brief_bytes:
-        suggestions.pop()
-        current = current.model_copy(update={"suggestions": list(suggestions)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
-
-    # 5. compact active_specs[i].allowed_paths before dropping active_specs entries
-    specs = list(current.active_specs)
-    while _serialized_size_bytes(current) > max_brief_bytes:
-        max_idx = -1
-        max_len = 0
-        for idx, sp in enumerate(specs):
-            if len(sp.allowed_paths) > max_len:
-                max_len = len(sp.allowed_paths)
-                max_idx = idx
-        if max_idx < 0 or max_len == 0:
+    # 5. compact active_specs[i].allowed_paths (longest first) before dropping active_specs
+    specs: list[dict[str, Any]] = data["active_specs"]
+    while excess > 0 and specs:
+        longest = max(specs, key=lambda sp: len(sp["allowed_paths"]))
+        paths: list[str] = longest["allowed_paths"]
+        if not paths:
             break
-        target_spec = specs[max_idx]
-        specs[max_idx] = target_spec.model_copy(
-            update={"allowed_paths": target_spec.allowed_paths[:-1]}
-        )
-        current = current.model_copy(update={"active_specs": list(specs)})
-    while specs and _serialized_size_bytes(current) > max_brief_bytes:
-        specs.pop()
-        current = current.model_copy(update={"active_specs": list(specs)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
+        removed = paths.pop()
+        excess -= _json_byte_len(removed) + (1 if paths else 0)
+    _drop_list(data, "active_specs", range(len(specs) - 1, -1, -1))
 
-    # 6. lesson_audits (tail first)
-    audits = list(current.lesson_audits)
-    while audits and _serialized_size_bytes(current) > max_brief_bytes:
-        audits.pop()
-        current = current.model_copy(update={"lesson_audits": list(audits)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
+    # 6. lesson_audits (tail) -> 7. finding_groups (lowest-count tail) -> 8. active_runs (tail)
+    _drop_list(data, "lesson_audits", range(len(data["lesson_audits"]) - 1, -1, -1))
+    _drop_list(data, "finding_groups", _lowest_count_order(data["finding_groups"]))
+    _drop_list(data, "active_runs", range(len(data["active_runs"]) - 1, -1, -1))
 
-    # 7. finding_groups (lowest-count tail first — late fallback only)
-    findings = list(current.finding_groups)
-    while findings and _serialized_size_bytes(current) > max_brief_bytes:
-        _pop_lowest_count_tail(findings)
-        current = current.model_copy(update={"finding_groups": list(findings)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
-
-    # 8. active_runs (tail first)
-    active_runs = list(current.active_runs)
-    while active_runs and _serialized_size_bytes(current) > max_brief_bytes:
-        active_runs.pop()
-        current = current.model_copy(update={"active_runs": list(active_runs)})
-    if _serialized_size_bytes(current) <= max_brief_bytes:
-        return current
-
-    # 9. drift file lists (preserving immutable web_changed/pyproject_changed flags)
-    drift = current.engine_drift
+    # 9. drift file lists (preserving web_changed/pyproject_changed) -> 10. stale lesson IDs
+    drift = data["engine_drift"]
     for list_name in ("daemon_changed_files", "serve_changed_files", "changed_files"):
-        files = list(getattr(drift, list_name))
-        while files and _serialized_size_bytes(current) > max_brief_bytes:
-            files.pop()
-            drift = drift.model_copy(update={list_name: list(files)})
-            current = current.model_copy(update={"engine_drift": drift})
-        if _serialized_size_bytes(current) <= max_brief_bytes:
-            return current
-
-    # Final fallback: cap stale lesson ID lists only if still over budget.
+        _drop_list(drift, list_name, range(len(drift[list_name]) - 1, -1, -1))
     for id_field in ("partially_stale_active_lesson_ids", "stale_active_lesson_ids"):
-        ids = list(getattr(current, id_field))
-        while ids and _serialized_size_bytes(current) > max_brief_bytes:
-            ids.pop()
-            current = current.model_copy(update={id_field: list(ids)})
-        if _serialized_size_bytes(current) <= max_brief_bytes:
-            return current
+        _drop_list(data, id_field, range(len(data[id_field]) - 1, -1, -1))
 
-    return current
+    return HarnessEvaluationBrief.model_validate(data)
 
 
 def build_harness_evaluation_brief(
@@ -1103,18 +993,30 @@ def build_harness_evaluation_brief(
             )
             continue
 
-        if _is_transient_interruption(run, failed_steps):
+        if _is_transient_interruption(run, failed_steps, run_steps=run_steps):
             excluded_from_blockers.add(run.id)
             raw_reason = (
                 (last_failed.summary if last_failed is not None else "")
                 or run.status_reason
                 or "Transient runner interruption"
             )
+            inferred_code = (
+                _step_outcome_code(last_failed)
+                if last_failed is not None
+                else (
+                    StepOutcomeCode.INTERRUPTED_RECOVERY.value
+                    if any(
+                        step.kind == StepKind.RECOVERY and step.status == StepStatus.PASSED
+                        for step in run_steps
+                    )
+                    else "unknown"
+                )
+            )
             transient_interruptions.append(
                 TransientInterruptionSummary(
                     run_id=run.id,
                     spec_id=run.spec_id,
-                    outcome_code=_step_outcome_code(last_failed) if last_failed else "unknown",
+                    outcome_code=inferred_code,
                     failed_step_kind=last_failed.kind if last_failed else None,
                     reason_excerpt=_truncate_excerpt(raw_reason, max_excerpt_chars),
                     updated_at=run.updated_at,

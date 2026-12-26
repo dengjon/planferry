@@ -185,7 +185,9 @@ def test_approve_requires_live_match(fault: str) -> None:
         engine.runtime.resolve_live_pr_head_sha.return_value = None if fault == "unknown" else "new"
     scheduler = ConcurrentScheduler(projects=[project])
     with ThreadPoolExecutor() as executor:
-        assert scheduler._drain_control_intents(executor, lambda _: None) == 0
+        expected_dispatched = 0 if fault == "unreviewed" else 1
+        assert scheduler._drain_control_intents(executor, lambda _: None) == expected_dispatched
+    scheduler._reap_completed()
     assert engine.store.complete_intent.call_args.kwargs["status"] == ControlIntentStatus.FAILED
     engine.approve_pr.assert_not_called()
 

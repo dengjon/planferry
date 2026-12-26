@@ -27,6 +27,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from forgecruise._safe_files import atomic_write_json_checked
+from forgecruise._safe_files import read_json_nofollow as _read_json_nofollow
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
 from forgecruise.hosts._common import GitHostError, validate_commit_sha
 from forgecruise.models import utc_now_iso, validate_git_branch_name
@@ -36,8 +38,7 @@ from forgecruise.runners._protocol import RUNNER_PROXY_ENV_KEYS
 from forgecruise.scheduler import (
     OrchestratorLockError,
     ProcessFileLock,
-    _read_json_nofollow,
-    atomic_write_json_checked,
+    daemon_artifact_paths,
     inspect_daemon_status,
 )
 from forgecruise.store import backup_runtime_db
@@ -310,52 +311,52 @@ def _compact_state_for_persistence(state: SelfEvolveState) -> dict[str, Any]:
     if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
         return payload
 
-    # Stage 1: Drop oldest audit history entries first while preserving quarantine records.
-    history = list(bounded_history)
-    while history and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES:
-        history.pop(0)
-        compacted = compacted.model_copy(update={"restart_history": history})
-        payload = compacted.model_dump(mode="json")
+    # Stage 1: Drop oldest audit history entries first (single-pass slice) while keeping quarantine.
+    history_list: list[Any] = payload["restart_history"]
+    excess = _serialized_state_size_bytes(payload) - MAX_STATE_JSON_BYTES
+    if history_list and excess > 0:
+        drop_count = 0
+        for item in history_list:
+            excess -= len(
+                json.dumps(item, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            )
+            drop_count += 1
+            if excess <= 0:
+                break
+        del history_list[:drop_count]
+        while history_list and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES:
+            history_list.pop(0)
     if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
         return payload
 
     # Stage 2: Tighten diagnostic strings before ever dropping quarantine entries.
+    q_dict: dict[str, Any] = payload["quarantined_commits"]
     for tight_cap in (160, 80, 32):
-        tight_q = {
-            sha: record.model_copy(
-                update={
-                    "reason": _bound_diagnostic_text(record.reason, max_chars=tight_cap)
-                    or "quarantined"
-                }
+        for entry in q_dict.values():
+            entry["reason"] = (
+                _bound_diagnostic_text(str(entry.get("reason") or ""), max_chars=tight_cap)
+                or "quarantined"
             )
-            for sha, record in compacted.quarantined_commits.items()
-        }
-        tight_halt = (
-            _bound_diagnostic_text(compacted.auto_upgrade_halt_reason, max_chars=tight_cap)
-            if compacted.auto_upgrade_halt_reason is not None
-            else None
-        )
-        compacted = compacted.model_copy(
-            update={
-                "quarantined_commits": tight_q,
-                "auto_upgrade_halt_reason": tight_halt,
-            }
-        )
-        payload = compacted.model_dump(mode="json")
+        if payload.get("auto_upgrade_halt_reason") is not None:
+            payload["auto_upgrade_halt_reason"] = _bound_diagnostic_text(
+                str(payload["auto_upgrade_halt_reason"]), max_chars=tight_cap
+            )
         if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
             return payload
 
     # Stage 3: Last-resort eviction of oldest quarantine entries, always keeping the newest.
-    if len(compacted.quarantined_commits) > 1:
-        ordered_q = sorted(
-            enumerate(compacted.quarantined_commits.items()),
-            key=lambda pair: (pair[1][1].quarantined_at, pair[0]),
-        )
-        remaining_q = [item for _idx, item in ordered_q]
-        while len(remaining_q) > 1 and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES:
-            remaining_q.pop(0)
-            compacted = compacted.model_copy(update={"quarantined_commits": dict(remaining_q)})
-            payload = compacted.model_dump(mode="json")
+    if len(q_dict) > 1:
+        ordered_keys = [
+            key
+            for _idx, (key, _val) in sorted(
+                enumerate(q_dict.items()),
+                key=lambda pair: (str(pair[1][1].get("quarantined_at") or ""), pair[0]),
+            )
+        ]
+        while (
+            len(ordered_keys) > 1 and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES
+        ):
+            q_dict.pop(ordered_keys.pop(0), None)
 
     return payload
 
@@ -506,15 +507,28 @@ def _default_run_cmd(
     )
 
 
-def _read_db_watermark_readonly(db_path: Path) -> tuple[int, str | None] | None:
-    """Read `(run_count, latest_run_id)` strictly in `mode=ro`; return None if unreadable."""
+def _outcome_detail(outcome: CommandOutcome) -> str:
+    return _bound_diagnostic_text(
+        outcome.stderr.strip() or outcome.stdout.strip() or f"exit {outcome.returncode}"
+    )
+
+
+def _open_readonly_sqlite(db_path: Path, *, timeout: float) -> sqlite3.Connection | None:
     if not db_path.is_file() or db_path.is_symlink():
         return None
+    uri = f"{db_path.expanduser().resolve(strict=True).as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    conn.execute("PRAGMA query_only=ON;")
+    return conn
+
+
+def _read_db_watermark_readonly(db_path: Path) -> tuple[int, str | None] | None:
+    """Read `(run_count, latest_run_id)` strictly in `mode=ro`; return None if unreadable."""
     conn: sqlite3.Connection | None = None
     try:
-        uri = f"{db_path.expanduser().resolve(strict=True).as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
-        conn.execute("PRAGMA query_only=ON;")
+        conn = _open_readonly_sqlite(db_path, timeout=3.0)
+        if conn is None:
+            return None
         count_row = conn.execute("SELECT COUNT(*) FROM runs;").fetchone()
         run_count = int(count_row[0]) if count_row is not None else 0
         latest_row = conn.execute(
@@ -532,13 +546,11 @@ def _read_db_watermark_readonly(db_path: Path) -> tuple[int, str | None] | None:
 
 def _verify_sqlite_integrity_readonly(db_path: Path) -> bool:
     """Confirm `PRAGMA integrity_check == 'ok'` strictly via a `mode=ro` connection."""
-    if not db_path.is_file() or db_path.is_symlink():
-        return False
     conn: sqlite3.Connection | None = None
     try:
-        uri = f"{db_path.expanduser().resolve(strict=True).as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.execute("PRAGMA query_only=ON;")
+        conn = _open_readonly_sqlite(db_path, timeout=5.0)
+        if conn is None:
+            return False
         rows = conn.execute("PRAGMA integrity_check;").fetchall()
         return len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok"
     except (sqlite3.Error, OSError):
@@ -591,22 +603,26 @@ def restore_runtime_db_from_backup(backup_path: Path, target_db: Path) -> None:
         raise
 
 
+def _fetch_json(url: str, *, label: str, timeout_sec: float) -> tuple[Any, str | None]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                return None, f"{label} returned HTTP {resp.status}"
+            return json.loads(resp.read().decode("utf-8")), None
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError) as exc:
+        return None, redact_text(f"{label} failed: {exc}")
+
+
 def _default_probe_health(
     serve_url: str, *, timeout_sec: float = DEFAULT_HEALTH_TIMEOUT_SEC
 ) -> HealthProbeResult:
     """Probe `GET /api/health` and `GET /api/projects` over HTTP."""
     base = serve_url.rstrip("/")
-    try:
-        with urllib.request.urlopen(f"{base}/api/health", timeout=timeout_sec) as resp:
-            if resp.status != 200:
-                return HealthProbeResult(
-                    healthy=False,
-                    detail=f"/api/health returned HTTP {resp.status}",
-                )
-            health_data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError) as exc:
-        return HealthProbeResult(healthy=False, detail=redact_text(f"/api/health failed: {exc}"))
-
+    health_data, err = _fetch_json(
+        f"{base}/api/health", label="/api/health", timeout_sec=timeout_sec
+    )
+    if err is not None:
+        return HealthProbeResult(healthy=False, detail=err)
     if not isinstance(health_data, dict):
         return HealthProbeResult(healthy=False, detail="/api/health payload is not a JSON object")
 
@@ -623,24 +639,13 @@ def _default_probe_health(
             detail=f"/api/health status={status!r}",
         )
 
-    try:
-        with urllib.request.urlopen(f"{base}/api/projects", timeout=timeout_sec) as resp:
-            if resp.status != 200:
-                return HealthProbeResult(
-                    healthy=False,
-                    status=status,
-                    event_epoch=event_epoch,
-                    detail=f"/api/projects returned HTTP {resp.status}",
-                )
-            projects_data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError) as exc:
+    projects_data, proj_err = _fetch_json(
+        f"{base}/api/projects", label="/api/projects", timeout_sec=timeout_sec
+    )
+    if proj_err is not None:
         return HealthProbeResult(
-            healthy=False,
-            status=status,
-            event_epoch=event_epoch,
-            detail=redact_text(f"/api/projects failed: {exc}"),
+            healthy=False, status=status, event_epoch=event_epoch, detail=proj_err
         )
-
     if not isinstance(projects_data, list):
         return HealthProbeResult(
             healthy=False,
@@ -649,15 +654,14 @@ def _default_probe_health(
             detail="/api/projects payload is not a JSON array",
         )
 
-    bad_projects: list[str] = []
-    for item in projects_data:
-        if not isinstance(item, dict):
-            bad_projects.append("invalid_entry")
-            continue
-        rstat = str(item.get("runtime_status") or "").strip().lower()
-        if rstat != "ok":
-            pid = str(item.get("project_id") or "unknown")
-            bad_projects.append(f"{pid}:{rstat}")
+    bad_projects = [
+        "invalid_entry"
+        if not isinstance(item, dict)
+        else f"{item.get('project_id') or 'unknown'}:{rstat}"
+        for item in projects_data
+        if not isinstance(item, dict)
+        or (rstat := str(item.get("runtime_status") or "").strip().lower()) != "ok"
+    ]
     if bad_projects:
         return HealthProbeResult(
             healthy=False,
@@ -666,13 +670,8 @@ def _default_probe_health(
             projects_ok=False,
             detail=f"Unhealthy projects: {', '.join(bad_projects)}",
         )
-
     return HealthProbeResult(
-        healthy=True,
-        status=status,
-        event_epoch=event_epoch,
-        projects_ok=True,
-        detail="ok",
+        healthy=True, status=status, event_epoch=event_epoch, projects_ok=True, detail="ok"
     )
 
 
@@ -1140,32 +1139,28 @@ class SelfHostUpgradeController:
         if pid is None or pid <= 0:
             return
         tracked = self._managed_children.get(pid)
-        if tracked is not None:
-            tracked_role, proc = tracked
-            if tracked_role == role:
-                self._managed_children.pop(pid, None)
-                if hasattr(proc, "poll") and proc.poll() is not None:
-                    with suppress(Exception):
-                        proc.wait(timeout=0)
-                    return
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    proc.terminate()
-                if hasattr(proc, "wait"):
-                    try:
-                        proc.wait(timeout=5.0)
-                        return
-                    except subprocess.TimeoutExpired:
-                        with suppress(ProcessLookupError, PermissionError, OSError):
-                            proc.kill()
-                        with suppress(Exception):
-                            proc.wait(timeout=2.0)
-                        return
-                _terminate_pid(pid)
+        if tracked is not None and tracked[0] == role:
+            self._managed_children.pop(pid, None)
+            proc = tracked[1]
+            if hasattr(proc, "poll") and proc.poll() is not None:
+                with suppress(Exception):
+                    proc.wait(timeout=0)
                 return
-
-        if not self._verify_pid_owned(pid, role):
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+            if hasattr(proc, "wait"):
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        proc.kill()
+                    with suppress(Exception):
+                        proc.wait(timeout=2.0)
+                return
+            _terminate_pid(pid)
             return
-        _terminate_pid(pid)
+        if self._verify_pid_owned(pid, role):
+            _terminate_pid(pid)
 
     def _default_stop_daemon(self, pid: int | None) -> None:
         self._stop_owned_process(pid, "daemon")
@@ -1214,22 +1209,13 @@ class SelfHostUpgradeController:
 
     def _daemon_lock_and_state_paths(self) -> tuple[Path, Path, Path]:
         if self.all_projects:
-            ws_state = state_dir_path(self.workspace_root)
-            return (
-                ws_state / "scheduler.lock",
-                ws_state / "daemon_state.json",
-                ws_state / "daemon_receipt.json",
-            )
+            return daemon_artifact_paths(state_dir_path(self.workspace_root), workspace_scope=True)
         base_dir = (
             self.project_contexts[0].state_dir
             if self.project_contexts
             else state_dir_path(self.workspace_root)
         )
-        return (
-            base_dir / "orchestrator.lock",
-            base_dir / "daemon_state.json",
-            base_dir / "daemon_receipt.json",
-        )
+        return daemon_artifact_paths(base_dir, workspace_scope=False)
 
     def _default_inspect_daemon(self) -> dict[str, Any]:
         lock_path, state_path, receipt_path = self._daemon_lock_and_state_paths()
@@ -1284,16 +1270,10 @@ class SelfHostUpgradeController:
             detail="drained",
         )
 
-    def _default_start_daemon(self) -> StartedProcess:
-        argv = self._forgecruise_argv("run", "daemon", "--path", str(self.workspace_root))
-        if self.all_projects:
-            argv.append("--all-projects")
-        elif self.project_contexts and self.project_contexts[0].project_id:
-            argv.extend(["--project", self.project_contexts[0].project_id])
-        if self.daemon_interval is not None:
-            argv.extend(["--interval", str(self.daemon_interval)])
-
-        log_fd = _open_trusted_log_fd(self.state_dir, "daemon.log")
+    def _spawn_managed_process(
+        self, role: Literal["daemon", "serve"], argv: list[str], log_name: str
+    ) -> StartedProcess:
+        log_fd = _open_trusted_log_fd(self.state_dir, log_name)
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1306,8 +1286,18 @@ class SelfHostUpgradeController:
             )
         finally:
             os.close(log_fd)
-        self._managed_children[proc.pid] = ("daemon", proc)
-        return StartedProcess(pid=proc.pid, detail="spawned daemon")
+        self._managed_children[proc.pid] = (role, proc)
+        return StartedProcess(pid=proc.pid, detail=f"spawned {role}")
+
+    def _default_start_daemon(self) -> StartedProcess:
+        argv = self._forgecruise_argv("run", "daemon", "--path", str(self.workspace_root))
+        if self.all_projects:
+            argv.append("--all-projects")
+        elif self.project_contexts and self.project_contexts[0].project_id:
+            argv.extend(["--project", self.project_contexts[0].project_id])
+        if self.daemon_interval is not None:
+            argv.extend(["--interval", str(self.daemon_interval)])
+        return self._spawn_managed_process("daemon", argv, "daemon.log")
 
     def _build_serve_argv(self) -> list[str]:
         argv = self._forgecruise_argv("serve", "--path", str(self.workspace_root))
@@ -1320,53 +1310,47 @@ class SelfHostUpgradeController:
         return argv
 
     def _default_start_serve(self) -> StartedProcess:
-        argv = self._build_serve_argv()
-        log_fd = _open_trusted_log_fd(self.state_dir, "serve.log")
-        try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=self.workspace_root,
-                env=_build_child_env(self._active_python_executable),
-                stdin=subprocess.DEVNULL,
-                stdout=log_fd,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        finally:
-            os.close(log_fd)
-        self._managed_children[proc.pid] = ("serve", proc)
-        return StartedProcess(pid=proc.pid, detail="spawned serve")
+        return self._spawn_managed_process("serve", self._build_serve_argv(), "serve.log")
 
-    def _default_smoke_check(self, engine_repo: Path) -> SmokeCheckResult:
-        targets: list[str | None]
-        if self.project_contexts:
-            targets = list(dict.fromkeys(ctx.project_id for ctx in self.project_contexts))
-        else:
-            targets = [None]
-
+    def _run_doctor_checks(
+        self,
+        engine_repo: Path,
+        *,
+        python_executable: str | None = None,
+        runner: Callable[[list[str], Path | None, float], CommandOutcome] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Run `doctor --json` across managed projects; return `(failed_label, detail)`."""
+        targets: list[str | None] = (
+            list(dict.fromkeys(ctx.project_id for ctx in self.project_contexts))
+            if self.project_contexts
+            else [None]
+        )
+        run_fn = runner or self._run_cmd
         for project_id in targets:
-            doctor_argv = self._forgecruise_argv(
-                "doctor", "--path", str(self.workspace_root), "--json"
+            argv = self._forgecruise_argv(
+                "doctor",
+                "--path",
+                str(self.workspace_root),
+                "--json",
+                python_executable=python_executable,
             )
             if project_id:
-                doctor_argv.extend(["--project", project_id])
-            doc_res = self._run_cmd(doctor_argv, engine_repo, 60.0)
-            if doc_res.returncode != 0:
-                detail = _bound_diagnostic_text(
-                    doc_res.stderr.strip() or doc_res.stdout.strip() or f"exit {doc_res.returncode}"
-                )
-                label = f" ({project_id})" if project_id else ""
-                return SmokeCheckResult(passed=False, detail=f"doctor failed{label}: {detail}")
+                argv.extend(["--project", project_id])
+            res = run_fn(argv, engine_repo, 60.0)
+            if res.returncode != 0:
+                return (f" ({project_id})" if project_id else ""), _outcome_detail(res)
+        return None, None
 
+    def _default_smoke_check(self, engine_repo: Path) -> SmokeCheckResult:
+        failed_label, detail = self._run_doctor_checks(engine_repo)
+        if detail is not None:
+            return SmokeCheckResult(passed=False, detail=f"doctor failed{failed_label}: {detail}")
         if self.extra_smoke_cmd:
             smoke_res = self._run_cmd(self.extra_smoke_cmd, engine_repo, 120.0)
             if smoke_res.returncode != 0:
-                detail = _bound_diagnostic_text(
-                    smoke_res.stderr.strip()
-                    or smoke_res.stdout.strip()
-                    or f"exit {smoke_res.returncode}"
+                return SmokeCheckResult(
+                    passed=False, detail=f"smoke check failed: {_outcome_detail(smoke_res)}"
                 )
-                return SmokeCheckResult(passed=False, detail=f"smoke check failed: {detail}")
         return SmokeCheckResult(passed=True, detail="ok")
 
     def _default_build_web(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
@@ -1379,10 +1363,7 @@ class SelfHostUpgradeController:
             raise RuntimeError("`npm` binary not found to build changed web/ assets")
         res = self._run_cmd([npm_bin, "run", "build"], web_dir, 300.0)
         if res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-            )
-            raise RuntimeError(f"web build failed: {detail}")
+            raise RuntimeError(f"web build failed: {_outcome_detail(res)}")
 
     def _default_restore_web(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
         _restore_directory(lkg_backup_dir / "web_dist", engine_repo / "web" / "dist")
@@ -1403,65 +1384,30 @@ class SelfHostUpgradeController:
 
         self._pending_candidate_venv = candidate_venv
         base_python = shutil.which("python3.12") or sys.executable
-        venv_res = self._run_pip_cmd(
-            [base_python, "-m", "venv", str(candidate_venv)],
-            engine_repo,
-            120.0,
-        )
-        if venv_res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                venv_res.stderr.strip() or venv_res.stdout.strip() or f"exit {venv_res.returncode}"
-            )
-            raise RuntimeError(f"Candidate venv creation failed: {detail}")
-
         candidate_python = candidate_venv / "bin" / "python"
-        pip_res = self._run_pip_cmd(
-            [str(candidate_python), "-m", "pip", "install", "-q", "-e", str(engine_repo)],
-            engine_repo,
-            300.0,
+        steps: tuple[tuple[str, list[str], float], ...] = (
+            ("Candidate venv creation", [base_python, "-m", "venv", str(candidate_venv)], 120.0),
+            (
+                "Candidate venv pip install",
+                [str(candidate_python), "-m", "pip", "install", "-q", "-e", str(engine_repo)],
+                300.0,
+            ),
+            (
+                "Candidate venv import check",
+                [str(candidate_python), "-c", "import forgecruise; print(forgecruise.__file__)"],
+                30.0,
+            ),
         )
-        if pip_res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                pip_res.stderr.strip() or pip_res.stdout.strip() or f"exit {pip_res.returncode}"
-            )
-            raise RuntimeError(f"Candidate venv pip install failed: {detail}")
+        for label, argv, timeout in steps:
+            res = self._run_pip_cmd(argv, engine_repo, timeout)
+            if res.returncode != 0:
+                raise RuntimeError(f"{label} failed: {_outcome_detail(res)}")
 
-        import_res = self._run_pip_cmd(
-            [str(candidate_python), "-c", "import forgecruise; print(forgecruise.__file__)"],
-            engine_repo,
-            30.0,
+        failed_label, detail = self._run_doctor_checks(
+            engine_repo, python_executable=str(candidate_python), runner=self._run_pip_cmd
         )
-        if import_res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                import_res.stderr.strip()
-                or import_res.stdout.strip()
-                or f"exit {import_res.returncode}"
-            )
-            raise RuntimeError(f"Candidate venv import check failed: {detail}")
-
-        targets: list[str | None]
-        if self.project_contexts:
-            targets = list(dict.fromkeys(ctx.project_id for ctx in self.project_contexts))
-        else:
-            targets = [None]
-        for project_id in targets:
-            doctor_argv = self._forgecruise_argv(
-                "doctor",
-                "--path",
-                str(self.workspace_root),
-                "--json",
-                python_executable=str(candidate_python),
-            )
-            if project_id:
-                doctor_argv.extend(["--project", project_id])
-            doc_res = self._run_pip_cmd(doctor_argv, engine_repo, 60.0)
-            if doc_res.returncode != 0:
-                detail = _bound_diagnostic_text(
-                    doc_res.stderr.strip() or doc_res.stdout.strip() or f"exit {doc_res.returncode}"
-                )
-                label = f" ({project_id})" if project_id else ""
-                raise RuntimeError(f"Candidate venv doctor check failed{label}: {detail}")
-
+        if detail is not None:
+            raise RuntimeError(f"Candidate venv doctor check failed{failed_label}: {detail}")
         self._active_python_executable = str(candidate_python)
 
     def _default_restore_python_env(self, engine_repo: Path, lkg_backup_dir: Path) -> None:
@@ -1552,29 +1498,27 @@ class SelfHostUpgradeController:
             )
         return True, "ok"
 
-    def _checkout_fast_forward(self, target_sha: str) -> None:
-        branch = self._current_branch_name()
-        if branch is not None:
-            res = self._run_git("merge", "--ff-only", target_sha)
-        else:
-            res = self._run_git("checkout", "--detach", target_sha)
+    def _checkout_engine_commit(
+        self, target_sha: str, *, branch_args: tuple[str, ...], label: str
+    ) -> None:
+        args = (
+            (*branch_args, target_sha)
+            if self._current_branch_name()
+            else ("checkout", "--detach", target_sha)
+        )
+        res = self._run_git(*args)
         if res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-            )
-            raise RuntimeError(f"Fast-forward checkout to {target_sha} failed: {detail}")
+            raise RuntimeError(f"{label} to {target_sha} failed: {_outcome_detail(res)}")
+
+    def _checkout_fast_forward(self, target_sha: str) -> None:
+        self._checkout_engine_commit(
+            target_sha, branch_args=("merge", "--ff-only"), label="Fast-forward checkout"
+        )
 
     def _restore_git_commit(self, lkg_commit: str) -> None:
-        branch = self._current_branch_name()
-        if branch is not None:
-            res = self._run_git("reset", "--hard", lkg_commit)
-        else:
-            res = self._run_git("checkout", "--detach", lkg_commit)
-        if res.returncode != 0:
-            detail = _bound_diagnostic_text(
-                res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-            )
-            raise RuntimeError(f"LKG restore to {lkg_commit} failed: {detail}")
+        self._checkout_engine_commit(
+            lkg_commit, branch_args=("reset", "--hard"), label="LKG restore"
+        )
 
     def _acquire_fence_with_retry(self, fence: WriterFence, *, attempts: int = 10) -> None:
         for attempt in range(attempts):
@@ -1615,6 +1559,42 @@ class SelfHostUpgradeController:
             )
         )
 
+    def _finalize_upgrade(
+        self,
+        state: SelfEvolveState,
+        *,
+        scope: RestartScope,
+        lkg_commit: str,
+        target_sha: str,
+        outcome: Literal["succeeded", "rolled_back", "aborted", "escalated", "skipped", "dry_run"],
+        detail: str,
+        reason: str | None = None,
+        quarantined: bool = False,
+        db_rewound: bool = False,
+        escalated: bool = False,
+        backups: Sequence[ProjectDbBackup] = (),
+    ) -> UpgradeResult:
+        self._record_history(
+            state,
+            scope=scope,
+            from_commit=lkg_commit,
+            to_commit=target_sha,
+            outcome=outcome,
+            detail=detail,
+        )
+        save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
+        return UpgradeResult(
+            outcome=outcome,
+            scope=scope,
+            from_commit=lkg_commit,
+            target_commit=target_sha,
+            reason=detail if reason is None else reason,
+            quarantined=quarantined,
+            db_rewound=db_rewound,
+            escalated=escalated,
+            backups=list(backups),
+        )
+
     def _escalate_upgrade(
         self,
         state: SelfEvolveState,
@@ -1631,62 +1611,61 @@ class SelfHostUpgradeController:
         self._quarantine_commit(state, target_sha, bounded_reason)
         state.auto_upgrade_halted = True
         state.auto_upgrade_halt_reason = bounded_reason
-        self._record_history(
+        return self._finalize_upgrade(
             state,
             scope=scope,
-            from_commit=lkg_commit,
-            to_commit=target_sha,
+            lkg_commit=lkg_commit,
+            target_sha=target_sha,
             outcome="escalated",
             detail=bounded_reason,
-        )
-        save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-        return UpgradeResult(
-            outcome="escalated",
-            scope=scope,
-            from_commit=lkg_commit,
-            target_commit=target_sha,
-            reason=bounded_reason,
             quarantined=True,
             db_rewound=db_rewound,
             escalated=True,
-            backups=list(backups),
+            backups=backups,
         )
 
+    def _probe_serve_with_epoch(
+        self, prev_epoch: str | None
+    ) -> tuple[bool, HealthProbeResult, str, bool]:
+        """Return `(ok, probe, detail, missing_epoch)` for one managed serve health probe."""
+        probe = self._probe_health(self.serve_url)
+        if not probe.healthy:
+            return False, probe, probe.detail, False
+        if not probe.event_epoch:
+            detail = "Missing event_epoch in /api/health"
+            return (
+                False,
+                probe.model_copy(update={"healthy": False, "detail": detail}),
+                detail,
+                True,
+            )
+        if prev_epoch is not None and probe.event_epoch == prev_epoch:
+            detail = f"event_epoch did not advance (still {prev_epoch!r})"
+            return (
+                False,
+                probe.model_copy(update={"healthy": False, "detail": detail}),
+                detail,
+                False,
+            )
+        return True, probe, "ok", False
+
     def _verify_serve_health_window(
-        self,
-        prev_epoch: str | None,
-        *,
-        candidate_pid: int | None = None,
+        self, prev_epoch: str | None, *, candidate_pid: int | None = None
     ) -> tuple[bool, HealthProbeResult]:
         last_probe = HealthProbeResult(healthy=False, detail="no health probes run")
         for idx in range(self.verify_probes):
             alive, alive_detail = self._check_spawned_child_alive(candidate_pid, "serve")
             if not alive:
                 return False, HealthProbeResult(healthy=False, detail=alive_detail)
-
-            probe = self._probe_health(self.serve_url)
+            ok, probe, _detail, missing_epoch = self._probe_serve_with_epoch(prev_epoch)
             last_probe = probe
-            if not probe.healthy:
-                if idx + 1 < self.verify_probes:
-                    self._sleep(self.verify_interval_sec)
-                    continue
+            if missing_epoch:
                 return False, probe
-            if not probe.event_epoch:
-                return False, probe.model_copy(
-                    update={"healthy": False, "detail": "Missing event_epoch in /api/health"}
-                )
-            if prev_epoch is not None and probe.event_epoch == prev_epoch:
-                if idx + 1 < self.verify_probes:
+            if idx + 1 < self.verify_probes:
+                if self.verify_interval_sec > 0 or not ok:
                     self._sleep(self.verify_interval_sec)
-                    continue
-                return False, probe.model_copy(
-                    update={
-                        "healthy": False,
-                        "detail": f"event_epoch did not advance (still {prev_epoch!r})",
-                    }
-                )
-            if idx + 1 < self.verify_probes and self.verify_interval_sec > 0:
-                self._sleep(self.verify_interval_sec)
+                continue
+            return ok, probe
         return True, last_probe
 
     def _verify_full_restart_window(
@@ -1702,78 +1681,53 @@ class SelfHostUpgradeController:
         manage_serve = self.serve_mode == ServeMode.MANAGED
 
         for idx in range(self.verify_probes):
-            daemon_child_ok, daemon_child_detail = self._check_spawned_child_alive(
-                candidate_daemon_pid, "daemon"
-            )
-            if not daemon_child_ok:
-                return False, last_daemon, last_probe, daemon_child_detail
+            checks: list[tuple[int | None, ProcessRole]] = [(candidate_daemon_pid, "daemon")]
             if manage_serve:
-                serve_child_ok, serve_child_detail = self._check_spawned_child_alive(
-                    candidate_serve_pid, "serve"
-                )
-                if not serve_child_ok:
+                checks.append((candidate_serve_pid, "serve"))
+            for pid, role in checks:
+                alive, detail = self._check_spawned_child_alive(pid, role)
+                if not alive:
                     return (
                         False,
                         last_daemon,
-                        HealthProbeResult(healthy=False, detail=serve_child_detail),
-                        serve_child_detail,
+                        HealthProbeResult(healthy=False, detail=detail)
+                        if role == "serve"
+                        else last_probe,
+                        detail,
                     )
 
-            daemon_info = self._inspect_daemon()
-            last_daemon = daemon_info
+            daemon_info = last_daemon = self._inspect_daemon()
             daemon_ok = (
                 bool(daemon_info.get("alive"))
                 and daemon_info.get("error") is None
                 and str(daemon_info.get("engine_commit") or "").strip() == target_sha
             )
-
-            if not manage_serve:
-                if daemon_ok:
-                    if idx + 1 < self.verify_probes and self.verify_interval_sec > 0:
-                        self._sleep(self.verify_interval_sec)
-                        continue
-                    return (
-                        True,
-                        daemon_info,
-                        HealthProbeResult(healthy=True, detail="serve_not_managed"),
-                        "ok",
-                    )
-                if idx + 1 < self.verify_probes:
-                    self._sleep(self.verify_interval_sec)
-                    continue
-                return (
-                    False,
-                    daemon_info,
-                    HealthProbeResult(healthy=False, detail="serve_not_managed"),
-                    f"daemon unhealthy (alive={daemon_info.get('alive')}, "
-                    f"commit={daemon_info.get('engine_commit')!r}, expected={target_sha!r})",
+            if manage_serve:
+                serve_ok, probe, serve_detail, _ = self._probe_serve_with_epoch(prev_serve_epoch)
+            else:
+                serve_ok, probe, serve_detail = (
+                    True,
+                    HealthProbeResult(healthy=daemon_ok, detail="serve_not_managed"),
+                    "ok",
                 )
-
-            probe = self._probe_health(self.serve_url)
             last_probe = probe
-            epoch_ok = bool(probe.event_epoch) and (
-                prev_serve_epoch is None or probe.event_epoch != prev_serve_epoch
-            )
-            if daemon_ok and probe.healthy and epoch_ok:
+            if daemon_ok and serve_ok:
                 if idx + 1 < self.verify_probes and self.verify_interval_sec > 0:
                     self._sleep(self.verify_interval_sec)
                     continue
                 return True, daemon_info, probe, "ok"
-
             if idx + 1 < self.verify_probes:
                 self._sleep(self.verify_interval_sec)
                 continue
 
-            reasons: list[str] = []
+            reasons = []
             if not daemon_ok:
                 reasons.append(
                     f"daemon unhealthy (alive={daemon_info.get('alive')}, "
                     f"commit={daemon_info.get('engine_commit')!r}, expected={target_sha!r})"
                 )
-            if not probe.healthy:
-                reasons.append(f"serve unhealthy ({probe.detail})")
-            elif not epoch_ok:
-                reasons.append(f"serve event_epoch unchanged or missing ({probe.event_epoch!r})")
+            if manage_serve and not serve_ok:
+                reasons.append(f"serve unhealthy ({serve_detail})")
             return False, daemon_info, probe, "; ".join(reasons)
 
         return False, last_daemon, last_probe, "verification window exhausted"
@@ -1924,6 +1878,10 @@ class SelfHostUpgradeController:
             state, drift, current_head=current_head, target_sha=target_sha
         )
 
+    def _owned_serve_pid(self, state: SelfEvolveState) -> int | None:
+        pid = state.serve_release.pid
+        return pid if pid is not None and self._verify_pid_owned(pid, "serve") else None
+
     def _apply_serve_only(
         self,
         state: SelfEvolveState,
@@ -1940,29 +1898,20 @@ class SelfHostUpgradeController:
         )
 
         # Pre-mutation ownership & occupied-port guard in managed mode.
-        ownership_err = self._check_managed_serve_ownership(state)
-        if ownership_err is not None:
+        if (ownership_err := self._check_managed_serve_ownership(state)) is not None:
             return UpgradeResult(
                 outcome="aborted",
                 scope=RestartScope.SERVE_ONLY,
                 from_commit=lkg_commit,
                 target_commit=target_sha,
                 reason=ownership_err,
-                quarantined=False,
             )
 
         web_changed, _pyproject_changed = self._detect_build_flags(lkg_commit, target_sha, drift)
         lkg_artifact_dir = self.artifacts_dir / lkg_commit
         new_serve_pid: int | None = None
-        checked_out = False
-        web_build_attempted = False
-        prev_serve_stopped = False
-        prev_owned_pid = (
-            state.serve_release.pid
-            if state.serve_release.pid is not None
-            and self._verify_pid_owned(state.serve_release.pid, "serve")
-            else None
-        )
+        checked_out = web_build_attempted = prev_serve_stopped = False
+        prev_owned_pid = self._owned_serve_pid(state)
         self._active_python_executable = lkg_serve_python
 
         try:
@@ -1992,20 +1941,13 @@ class SelfHostUpgradeController:
                 python_executable=self._active_python_executable,
                 updated_at=utc_now_iso(),
             )
-            self._record_history(
+            return self._finalize_upgrade(
                 state,
                 scope=RestartScope.SERVE_ONLY,
-                from_commit=lkg_commit,
-                to_commit=target_sha,
+                lkg_commit=lkg_commit,
+                target_sha=target_sha,
                 outcome="succeeded",
                 detail=f"serve upgraded with event_epoch={probe.event_epoch}",
-            )
-            save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-            return UpgradeResult(
-                outcome="succeeded",
-                scope=RestartScope.SERVE_ONLY,
-                from_commit=lkg_commit,
-                target_commit=target_sha,
                 reason="ok",
             )
         except Exception as exc:
@@ -2048,25 +1990,70 @@ class SelfHostUpgradeController:
                 updated_at=utc_now_iso(),
             )
             self._quarantine_commit(state, target_sha, err_msg)
-            self._record_history(
+            return self._finalize_upgrade(
                 state,
                 scope=RestartScope.SERVE_ONLY,
-                from_commit=lkg_commit,
-                to_commit=target_sha,
+                lkg_commit=lkg_commit,
+                target_sha=target_sha,
                 outcome="rolled_back",
                 detail=err_msg,
-            )
-            save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-            return UpgradeResult(
-                outcome="rolled_back",
-                scope=RestartScope.SERVE_ONLY,
-                from_commit=lkg_commit,
-                target_commit=target_sha,
-                reason=err_msg,
                 quarantined=True,
             )
         finally:
             self._active_python_executable = sys.executable
+
+    def _record_abort(
+        self, state: SelfEvolveState, *, lkg_commit: str, target_sha: str, reason: str
+    ) -> UpgradeResult:
+        return self._finalize_upgrade(
+            state,
+            scope=RestartScope.FULL_RESTART,
+            lkg_commit=lkg_commit,
+            target_sha=target_sha,
+            outcome="aborted",
+            detail=reason,
+        )
+
+    def _restart_lkg_services(
+        self,
+        state: SelfEvolveState,
+        *,
+        lkg_commit: str,
+        lkg_daemon_python: str,
+        lkg_serve_python: str,
+        manage_serve: bool,
+        prev_serve_epoch: str | None,
+        preserve_serve_commit: bool,
+    ) -> None:
+        self._active_python_executable = lkg_daemon_python
+        lkg_daemon = self._start_daemon()
+        lkg_daemon_info = self._inspect_daemon()
+        lkg_serve: StartedProcess | None = None
+        lkg_probe: HealthProbeResult | None = None
+        if manage_serve:
+            self._active_python_executable = lkg_serve_python
+            lkg_serve = self._start_serve()
+            lkg_probe = self._probe_health(self.serve_url)
+        now_iso = utc_now_iso()
+        state.daemon_release = DaemonReleaseState(
+            commit=lkg_commit,
+            lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
+            pid=lkg_daemon_info.get("pid") or lkg_daemon.pid,
+            daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
+            python_executable=lkg_daemon_python,
+            updated_at=now_iso,
+        )
+        if manage_serve and lkg_serve is not None and lkg_probe is not None:
+            state.serve_release = ServeReleaseState(
+                commit=(state.serve_release.commit or lkg_commit)
+                if preserve_serve_commit
+                else lkg_commit,
+                lkg_commit=state.serve_release.lkg_commit or lkg_commit,
+                pid=lkg_serve.pid,
+                event_epoch=lkg_probe.event_epoch or prev_serve_epoch,
+                python_executable=lkg_serve_python,
+                updated_at=now_iso,
+            )
 
     def _apply_full_restart(
         self,
@@ -2086,25 +2073,19 @@ class SelfHostUpgradeController:
         )
 
         # 0. In managed mode, check serve ownership / port occupancy before drain or Git mutation.
-        if manage_serve:
-            ownership_err = self._check_managed_serve_ownership(state)
-            if ownership_err is not None:
-                return UpgradeResult(
-                    outcome="aborted",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
-                    reason=ownership_err,
-                    quarantined=False,
-                )
+        if (
+            manage_serve
+            and (ownership_err := self._check_managed_serve_ownership(state)) is not None
+        ):
+            return UpgradeResult(
+                outcome="aborted",
+                scope=RestartScope.FULL_RESTART,
+                from_commit=lkg_commit,
+                target_commit=target_sha,
+                reason=ownership_err,
+            )
 
-        prev_owned_serve_pid = (
-            state.serve_release.pid
-            if manage_serve
-            and state.serve_release.pid is not None
-            and self._verify_pid_owned(state.serve_release.pid, "serve")
-            else None
-        )
+        prev_owned_serve_pid = self._owned_serve_pid(state) if manage_serve else None
         self._active_python_executable = lkg_daemon_python
         self._pending_target_sha = target_sha
         self._pending_lkg_python = lkg_daemon_python
@@ -2114,44 +2095,23 @@ class SelfHostUpgradeController:
             # 1. Quiesce via FEAT-055 graceful drain.
             drain_res = self._drain_daemon(self.drain_timeout_sec)
             if not drain_res.drained:
-                reason = _bound_diagnostic_text(
-                    drain_res.detail or "Graceful daemon drain failed or timed out"
-                )
-                self._record_history(
+                return self._record_abort(
                     state,
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    to_commit=target_sha,
-                    outcome="aborted",
-                    detail=reason,
-                )
-                save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                return UpgradeResult(
-                    outcome="aborted",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
-                    reason=reason,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
+                    reason=_bound_diagnostic_text(
+                        drain_res.detail or "Graceful daemon drain failed or timed out"
+                    ),
                 )
 
-            post_drain_status = self._inspect_daemon()
-            if post_drain_status.get("lock_held"):
-                reason = "Daemon lock still held after drain reported completion; aborting upgrade"
-                self._record_history(
+            if self._inspect_daemon().get("lock_held"):
+                return self._record_abort(
                     state,
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    to_commit=target_sha,
-                    outcome="aborted",
-                    detail=reason,
-                )
-                save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                return UpgradeResult(
-                    outcome="aborted",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
-                    reason=reason,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
+                    reason=(
+                        "Daemon lock still held after drain reported completion; aborting upgrade"
+                    ),
                 )
 
             # 2. Stop owned serve (managed mode only) & acquire writer fence across all locks.
@@ -2168,46 +2128,17 @@ class SelfHostUpgradeController:
                 reason = _bound_diagnostic_text(
                     f"Writer fence contended prior to staging/backup; aborting upgrade: {exc}"
                 )
-                self._active_python_executable = lkg_daemon_python
-                lkg_daemon = self._start_daemon()
-                lkg_daemon_info = self._inspect_daemon()
-                now_iso = utc_now_iso()
-                state.daemon_release = DaemonReleaseState(
-                    commit=lkg_commit,
-                    lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
-                    pid=lkg_daemon_info.get("pid") or lkg_daemon.pid,
-                    daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
-                    python_executable=lkg_daemon_python,
-                    updated_at=now_iso,
-                )
-                if manage_serve:
-                    self._active_python_executable = lkg_serve_python
-                    lkg_serve = self._start_serve()
-                    lkg_probe = self._probe_health(self.serve_url)
-                    state.serve_release = ServeReleaseState(
-                        commit=state.serve_release.commit or lkg_commit,
-                        lkg_commit=state.serve_release.lkg_commit or lkg_commit,
-                        pid=lkg_serve.pid,
-                        event_epoch=lkg_probe.event_epoch or prev_serve_epoch,
-                        python_executable=lkg_serve_python,
-                        updated_at=now_iso,
-                    )
-                self._record_history(
+                self._restart_lkg_services(
                     state,
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    to_commit=target_sha,
-                    outcome="aborted",
-                    detail=reason,
+                    lkg_commit=lkg_commit,
+                    lkg_daemon_python=lkg_daemon_python,
+                    lkg_serve_python=lkg_serve_python,
+                    manage_serve=manage_serve,
+                    prev_serve_epoch=prev_serve_epoch,
+                    preserve_serve_commit=True,
                 )
-                save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                return UpgradeResult(
-                    outcome="aborted",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
-                    reason=reason,
-                    quarantined=False,
+                return self._record_abort(
+                    state, lkg_commit=lkg_commit, target_sha=target_sha, reason=reason
                 )
 
             web_changed, pyproject_changed = self._detect_build_flags(lkg_commit, target_sha, drift)
@@ -2279,24 +2210,17 @@ class SelfHostUpgradeController:
                         python_executable=candidate_python,
                         updated_at=now_iso,
                     )
-                self._record_history(
+                return self._finalize_upgrade(
                     state,
                     scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    to_commit=target_sha,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
                     outcome="succeeded",
                     detail=(
                         f"daemon+serve upgraded to {target_sha}"
                         if manage_serve
                         else f"daemon upgraded to {target_sha} (serve_mode={self.serve_mode.value})"
                     ),
-                )
-                save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                return UpgradeResult(
-                    outcome="succeeded",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
                     reason="ok",
                     backups=backups,
                 )
@@ -2334,13 +2258,12 @@ class SelfHostUpgradeController:
                         # Check No-Silent-Rewind Guard before touching any runtime.db!
                         escalation_reason = self._detect_post_upgrade_work(backups)
                         if escalation_reason is not None:
-                            full_reason = _compose_diagnostic_reason(err_msg, escalation_reason)
                             return self._escalate_upgrade(
                                 state,
                                 scope=RestartScope.FULL_RESTART,
                                 lkg_commit=lkg_commit,
                                 target_sha=target_sha,
-                                reason=full_reason,
+                                reason=_compose_diagnostic_reason(err_msg, escalation_reason),
                                 db_rewound=False,
                                 backups=backups,
                             )
@@ -2353,67 +2276,36 @@ class SelfHostUpgradeController:
                     finally:
                         fence.release()
 
-                    self._active_python_executable = lkg_daemon_python
-                    lkg_daemon = self._start_daemon()
-                    lkg_daemon_info = self._inspect_daemon()
-                    rollback_lkg_serve: StartedProcess | None = None
-                    rollback_lkg_probe: HealthProbeResult | None = None
-                    if manage_serve:
-                        self._active_python_executable = lkg_serve_python
-                        rollback_lkg_serve = self._start_serve()
-                        rollback_lkg_probe = self._probe_health(self.serve_url)
-                except Exception as rollback_exc:
-                    full_reason = _compose_diagnostic_reason(
-                        err_msg, f"Rollback failed: {rollback_exc}"
+                    self._restart_lkg_services(
+                        state,
+                        lkg_commit=lkg_commit,
+                        lkg_daemon_python=lkg_daemon_python,
+                        lkg_serve_python=lkg_serve_python,
+                        manage_serve=manage_serve,
+                        prev_serve_epoch=prev_serve_epoch,
+                        preserve_serve_commit=False,
                     )
+                except Exception as rollback_exc:
                     return self._escalate_upgrade(
                         state,
                         scope=RestartScope.FULL_RESTART,
                         lkg_commit=lkg_commit,
                         target_sha=target_sha,
-                        reason=full_reason,
+                        reason=_compose_diagnostic_reason(
+                            err_msg, f"Rollback failed: {rollback_exc}"
+                        ),
                         db_rewound=db_rewound,
                         backups=backups,
                     )
 
-                now_iso = utc_now_iso()
-                state.daemon_release = DaemonReleaseState(
-                    commit=lkg_commit,
-                    lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
-                    pid=lkg_daemon_info.get("pid") or lkg_daemon.pid,
-                    daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
-                    python_executable=lkg_daemon_python,
-                    updated_at=now_iso,
-                )
-                if (
-                    manage_serve
-                    and rollback_lkg_serve is not None
-                    and rollback_lkg_probe is not None
-                ):
-                    state.serve_release = ServeReleaseState(
-                        commit=lkg_commit,
-                        lkg_commit=state.serve_release.lkg_commit or lkg_commit,
-                        pid=rollback_lkg_serve.pid,
-                        event_epoch=rollback_lkg_probe.event_epoch or prev_serve_epoch,
-                        python_executable=lkg_serve_python,
-                        updated_at=now_iso,
-                    )
                 self._quarantine_commit(state, target_sha, err_msg)
-                self._record_history(
+                return self._finalize_upgrade(
                     state,
                     scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    to_commit=target_sha,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
                     outcome="rolled_back",
                     detail=err_msg,
-                )
-                save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                return UpgradeResult(
-                    outcome="rolled_back",
-                    scope=RestartScope.FULL_RESTART,
-                    from_commit=lkg_commit,
-                    target_commit=target_sha,
-                    reason=err_msg,
                     quarantined=True,
                     db_rewound=db_rewound,
                     backups=backups,

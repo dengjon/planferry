@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from forgecruise.scheduler import ProcessFileLock
@@ -32,6 +32,7 @@ from forgecruise.detect import (
     RunnerCapabilities,
     check_python_import_shadowing,
     detect_solo_environment,
+    normalize_runner_name,
 )
 from forgecruise.engine._helpers import (
     _format_local_verify_failure,
@@ -92,7 +93,8 @@ DEFAULT_SOLO_TOTAL_TIMEOUT_SEC: float = 3600.0
 DEFAULT_SOLO_MAX_AUTOFIX_ROUNDS: int = 2
 DEFAULT_SOLO_HEARTBEAT_SEC: float = 5.0
 
-_UNTRUSTED_FREE_VERIFY_SOURCES: frozenset[str] = frozenset({"none", "cli", "user"})
+UNTRUSTED_FREE_VERIFY_SOURCES: frozenset[str] = frozenset({"none", "cli", "user"})
+_UNTRUSTED_FREE_VERIFY_SOURCES = UNTRUSTED_FREE_VERIFY_SOURCES
 _MAX_FINGERPRINT_READ_BYTES: int = 1024 * 1024
 
 _VERIFICATION_CONTROL_BASENAMES: frozenset[str] = frozenset(
@@ -109,17 +111,9 @@ _VERIFICATION_CONTROL_BASENAMES: frozenset[str] = frozenset(
         "noxfile.py",
     }
 )
-_VERIFICATION_CONTROL_PREFIXES: tuple[str, ...] = (
-    "vitest.config.",
-    "jest.config.",
-)
+_VERIFICATION_CONTROL_PREFIXES: tuple[str, ...] = ("vitest.config.", "jest.config.")
 _TEST_DIRS: frozenset[str] = frozenset({"tests", "test", "__tests__"})
-_TEST_FILE_SUFFIXES: tuple[str, ...] = (
-    "_test.py",
-    "_test.go",
-    "_test.rs",
-    "_spec.rb",
-)
+_TEST_FILE_SUFFIXES: tuple[str, ...] = ("_test.py", "_test.go", "_test.rs", "_spec.rb")
 _PYTHON_VERIFY_CMD_RE = re.compile(
     r"(?:^|[\s;|&(/])(?:pytest|python\d*(?:\.\d+)*|unittest|py\.test|tox|nox|mypy)(?:\b|$)",
     re.IGNORECASE,
@@ -218,8 +212,7 @@ def _normalize_rel_path(raw: str) -> str:
     cleaned = raw.strip().replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
-    return "/".join(parts)
+    return "/".join(part for part in cleaned.split("/") if part not in {"", "."})
 
 
 def is_verification_control_file(rel_path: str) -> bool:
@@ -228,9 +221,9 @@ def is_verification_control_file(rel_path: str) -> bool:
     if not norm:
         return False
     basename = norm.rsplit("/", 1)[-1]
-    if basename in _VERIFICATION_CONTROL_BASENAMES:
-        return True
-    return any(basename.startswith(prefix) for prefix in _VERIFICATION_CONTROL_PREFIXES)
+    return basename in _VERIFICATION_CONTROL_BASENAMES or any(
+        basename.startswith(prefix) for prefix in _VERIFICATION_CONTROL_PREFIXES
+    )
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -242,13 +235,13 @@ def is_test_file(rel_path: str) -> bool:
     if not parts:
         return False
     basename = parts[-1]
-    if any(segment in _TEST_DIRS for segment in parts[:-1]):
-        return True
-    if ".test." in basename or ".spec." in basename:
-        return True
-    if basename.startswith("test_"):
-        return True
-    return basename.endswith(_TEST_FILE_SUFFIXES)
+    return (
+        any(segment in _TEST_DIRS for segment in parts[:-1])
+        or ".test." in basename
+        or ".spec." in basename
+        or basename.startswith("test_")
+        or basename.endswith(_TEST_FILE_SUFFIXES)
+    )
 
 
 def evaluate_test_tamper_guard(
@@ -257,84 +250,63 @@ def evaluate_test_tamper_guard(
     authorized_protected_paths: Sequence[str] = (),
     authorize_all: bool = False,
 ) -> TestTamperEvaluation:
-    """Evaluate Step 4 operation-aware Existing-Test & Verification-Control Tamper Guard.
-
-    - Newly added test files (`A`): allowed and recorded in `added_test_files`.
-    - Modified/deleted/type-changed (`M`/`D`/`T`/...) existing test files: blocked as
-      `TEST_TAMPER_BLOCKED` unless explicitly matched by `authorized_protected_paths`
-      (or `authorize_all=True`). `--allow` (`allowed_paths`) NEVER authorizes test tampering.
-    - Any change (`A`/`M`/`D`/`T`/...) to verification control files (`pyproject.toml`,
-      `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`,
-      `jest.config.*`, etc.): blocked unless explicitly authorized.
-    """
-    added_tests: list[str] = []
-    touched_existing_tests: list[str] = []
-    verify_controls: list[str] = []
-    unauthorized_existing: list[str] = []
-    unauthorized_controls: list[str] = []
+    """Evaluate Step 4 operation-aware Existing-Test & Verification-Control Tamper Guard."""
+    added_tests: set[str] = set()
+    touched_existing_tests: set[str] = set()
+    verify_controls: set[str] = set()
+    unauthorized_existing: set[str] = set()
+    unauthorized_controls: set[str] = set()
 
     def _is_authorized(rel_path: str) -> bool:
-        if authorize_all:
-            return True
-        return any(match_repo_path_rule(rel_path, rule) for rule in authorized_protected_paths)
+        return authorize_all or any(
+            match_repo_path_rule(rel_path, rule) for rule in authorized_protected_paths
+        )
 
     for raw_status, raw_path in name_status:
         status = raw_status.strip().upper()[:1]
         norm = _normalize_rel_path(raw_path)
         if not norm:
             continue
-
         if is_verification_control_file(norm):
-            if norm not in verify_controls:
-                verify_controls.append(norm)
-            if not _is_authorized(norm) and norm not in unauthorized_controls:
-                unauthorized_controls.append(norm)
-            continue
-
-        if is_test_file(norm):
+            verify_controls.add(norm)
+            if not _is_authorized(norm):
+                unauthorized_controls.add(norm)
+        elif is_test_file(norm):
             if status == "A":
-                if norm not in added_tests:
-                    added_tests.append(norm)
+                added_tests.add(norm)
             else:
-                if norm not in touched_existing_tests:
-                    touched_existing_tests.append(norm)
-                if not _is_authorized(norm) and norm not in unauthorized_existing:
-                    unauthorized_existing.append(norm)
+                touched_existing_tests.add(norm)
+                if not _is_authorized(norm):
+                    unauthorized_existing.add(norm)
 
-    added_tests.sort()
-    touched_existing_tests.sort()
-    verify_controls.sort()
-    unauthorized_existing.sort()
-    unauthorized_controls.sort()
-
+    unauth_controls_sorted = sorted(unauthorized_controls)
+    unauth_existing_sorted = sorted(unauthorized_existing)
     reasons: list[str] = []
-    if unauthorized_controls:
-        joined = ", ".join(unauthorized_controls)
+    if unauth_controls_sorted:
         reasons.append(
-            f"Modified or added verification control file(s) without explicit authorization: "
-            f"{joined}"
+            "Modified or added verification control file(s) without explicit authorization: "
+            + ", ".join(unauth_controls_sorted)
         )
-    if unauthorized_existing:
-        joined = ", ".join(unauthorized_existing)
+    if unauth_existing_sorted:
         reasons.append(
-            f"Modified or deleted existing test file(s) without explicit authorization: {joined}"
+            "Modified or deleted existing test file(s) without explicit authorization: "
+            + ", ".join(unauth_existing_sorted)
         )
 
-    passed = not unauthorized_controls and not unauthorized_existing
-    reason = ""
-    if not passed:
-        reason = (
-            "; ".join(reasons)
-            + ". Re-run with `--authorize-protected <path>` to explicitly authorize these files."
-        )
-
+    passed = not reasons
+    reason = (
+        ""
+        if passed
+        else "; ".join(reasons)
+        + ". Re-run with `--authorize-protected <path>` to explicitly authorize these files."
+    )
     return TestTamperEvaluation(
         passed=passed,
-        added_test_files=added_tests,
-        touched_existing_test_files=touched_existing_tests,
-        verification_control_files=verify_controls,
-        unauthorized_existing_test_files=unauthorized_existing,
-        unauthorized_verification_control_files=unauthorized_controls,
+        added_test_files=sorted(added_tests),
+        touched_existing_test_files=sorted(touched_existing_tests),
+        verification_control_files=sorted(verify_controls),
+        unauthorized_existing_test_files=unauth_existing_sorted,
+        unauthorized_verification_control_files=unauth_controls_sorted,
         reason=reason,
     )
 
@@ -345,15 +317,10 @@ def compute_verify_config_fingerprint(
     verify_cmd_source: str,
     verify_cmd: str | None,
 ) -> str:
-    """Compute a deterministic SHA-256 fingerprint for repo-sourced verification config files.
-
-    Returns `""` when `verify_cmd` is `None` or sourced from user CLI flags (`"none"`, `"cli"`,
-    `"user"`). For repo-sourced commands, hashes `(verify_cmd_source, verify_cmd)` together with
-    the exact bytes of every referenced manifest file and `.forgecruise/config.yaml` (if present).
-    """
+    """Compute a deterministic SHA-256 fingerprint for repo-sourced verification config files."""
     cleaned_source = verify_cmd_source.strip() or "none"
     cleaned_cmd = (verify_cmd or "").strip() or None
-    if cleaned_cmd is None or cleaned_source in _UNTRUSTED_FREE_VERIFY_SOURCES:
+    if cleaned_cmd is None or cleaned_source in UNTRUSTED_FREE_VERIFY_SOURCES:
         return ""
 
     resolved_root = repo_root.expanduser().resolve()
@@ -390,27 +357,186 @@ def compute_verify_config_fingerprint(
     return hasher.hexdigest()
 
 
-def _normalize_runner_name(raw: RunnerKind | str) -> str:
-    text = raw.value if isinstance(raw, RunnerKind) else str(raw)
-    cleaned = text.strip().lower()
-    if cleaned == "agy":
-        return RunnerKind.ANTIGRAVITY.value
-    return cleaned
+def resolve_solo_runners(
+    *,
+    coding_runner: RunnerKind | str | None,
+    review_runner: RunnerKind | str | None,
+    env: DetectedSoloEnvironment,
+    skip_review: bool = False,
+    injected_coding_runner: AgentRunner | None = None,
+    injected_review_runner: AgentRunner | None = None,
+) -> tuple[str, str | None]:
+    """Single source of truth for resolving `(coding_runner, review_runner)` in L0 Solo."""
+    if coding_runner is not None:
+        coding_name = normalize_runner_name(coding_runner)
+    elif injected_coding_runner is not None:
+        coding_name = normalize_runner_name(infer_runner_kind(injected_coding_runner))
+    elif env.recommended_runner is not None:
+        coding_name = normalize_runner_name(env.recommended_runner)
+    else:
+        raise SoloPreconditionError(
+            "No available coding runner detected. Pass an explicit runner "
+            "(e.g. `codex`, `antigravity`, or `mock`) or install a supported CLI."
+        )
+
+    if coding_name == RunnerKind.ORCA.value:
+        raise SoloPreconditionError(
+            "Orca runner is not supported in L0 Solo mode; choose a headless runner."
+        )
+
+    review_name: str | None
+    if skip_review:
+        review_name = None
+    elif review_runner is not None:
+        review_name = normalize_runner_name(review_runner)
+    elif injected_review_runner is not None:
+        review_name = normalize_runner_name(infer_runner_kind(injected_review_runner))
+    elif coding_name == RunnerKind.MOCK.value:
+        review_name = RunnerKind.MOCK.value
+    elif injected_coding_runner is not None:
+        review_name = coding_name
+    elif env.recommended_review_runner is not None:
+        review_name = normalize_runner_name(env.recommended_review_runner)
+    else:
+        review_name = coding_name
+
+    if review_name == RunnerKind.ORCA.value:
+        raise SoloPreconditionError(
+            "Independent review cannot use 'orca'; choose a headless review runner."
+        )
+    return coding_name, review_name
+
+
+def resolve_solo_verify(
+    *,
+    verify_cmd: str | None,
+    verify_cmd_source: str | None = None,
+    skip_verify: bool = False,
+    env: DetectedSoloEnvironment,
+    reject_blank_explicit: bool = False,
+) -> tuple[str | None, str]:
+    """Single source of truth for resolving `(verify_cmd, verify_cmd_source)` in L0 Solo."""
+    if skip_verify:
+        return None, "none"
+    if verify_cmd is not None:
+        cleaned = verify_cmd.strip() or None
+        if cleaned is None:
+            if reject_blank_explicit:
+                raise SoloPreconditionError(
+                    "`--verify` command cannot be empty; use `--no-verify` to skip verification."
+                )
+            return None, "none"
+        source = (verify_cmd_source or "cli").strip() or "cli"
+        return cleaned, source
+    if env.explicit_verify_cmd:
+        return env.explicit_verify_cmd, ".forgecruise/config.yaml"
+    if env.recommended_verify is not None:
+        return env.recommended_verify.command, env.recommended_verify.source
+    return None, "none"
+
+
+def runner_requires_consent(
+    runner_name: str | None,
+    capabilities: dict[str, RunnerCapabilities],
+    runner_instance: AgentRunner | None = None,
+) -> bool:
+    """Single source of truth for checking whether a Solo runner requires explicit user consent."""
+    if runner_name is None:
+        return False
+    canonical = normalize_runner_name(runner_name)
+    if canonical == RunnerKind.ANTIGRAVITY.value:
+        return True
+    if runner_instance is not None and getattr(runner_instance, "requires_explicit_consent", False):
+        return True
+    caps = capabilities.get(canonical)
+    return bool(caps is not None and caps.requires_explicit_consent)
+
+
+@dataclass(frozen=True)
+class SoloTrustAssessment:
+    """Unified evaluation of Solo trust-record match, repo-verify risk, and runner consent."""
+
+    matched_record: SoloTrustRecord | None
+    trust_matched: bool
+    is_repo_sourced_verify: bool
+    needs_runner_consent: bool
+
+
+def evaluate_solo_trust_requirement(
+    *,
+    repo_common_dir: Path,
+    trust_record: SoloTrustRecord | None,
+    capabilities: dict[str, RunnerCapabilities],
+    coding_runner: str,
+    review_runner: str | None,
+    verify_cmd: str | None,
+    verify_cmd_source: str,
+    verify_config_fingerprint: str,
+    coding_instance: AgentRunner | None = None,
+    review_instance: AgentRunner | None = None,
+) -> SoloTrustAssessment:
+    """Single source of truth for evaluating Solo trust and runner-consent requirements."""
+    trust_matched = trust_record is not None and trust_record.matches(
+        repo_common_dir=repo_common_dir,
+        verify_cmd_source=verify_cmd_source,
+        verify_cmd=verify_cmd,
+        verify_config_fingerprint=verify_config_fingerprint,
+        coding_runner=coding_runner,
+        review_runner=review_runner,
+    )
+    needs_consent = runner_requires_consent(
+        coding_runner, capabilities, coding_instance
+    ) or runner_requires_consent(review_runner, capabilities, review_instance)
+    is_repo_verify = (
+        verify_cmd is not None and verify_cmd_source not in UNTRUSTED_FREE_VERIFY_SOURCES
+    )
+    return SoloTrustAssessment(
+        matched_record=trust_record if trust_matched else None,
+        trust_matched=trust_matched,
+        is_repo_sourced_verify=is_repo_verify,
+        needs_runner_consent=needs_consent,
+    )
+
+
+def merge_solo_protected_paths(
+    env: DetectedSoloEnvironment,
+    extra_protected: Sequence[str] = (),
+    *,
+    ignore_invalid: bool = False,
+) -> list[str]:
+    """Combine Solo default protected paths with explicit repo config and CLI overrides."""
+    raw_items = [
+        *SOLO_DEFAULT_PROTECTED_PATHS,
+        *(env.explicit_protected_paths or ()),
+        *extra_protected,
+    ]
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not raw or not raw.strip():
+            continue
+        try:
+            validated = validate_relative_repo_path(raw)
+        except ValueError:
+            if ignore_invalid:
+                continue
+            raise
+        if validated not in seen:
+            seen.add(validated)
+            result.append(validated)
+    return result
 
 
 def _derive_title_and_slug(goal: str, explicit_title: str | None, task_id: str) -> tuple[str, str]:
     if explicit_title is not None and explicit_title.strip():
         title = explicit_title.strip()
     else:
-        first_line = ""
-        for raw_line in goal.splitlines():
-            stripped = raw_line.strip().lstrip("#").strip()
-            if stripped:
-                first_line = stripped
-                break
+        first_line = next(
+            (line.strip().lstrip("#").strip() for line in goal.splitlines() if line.strip()),
+            "",
+        )
         title = first_line[:120] if first_line else f"Solo task {task_id}"
-    raw_slug = _SLUG_SANITIZE_RE.sub("-", title.lower()).strip("-")[:48]
-    slug = raw_slug or task_id.lower()
+    slug = _SLUG_SANITIZE_RE.sub("-", title.lower()).strip("-")[:48] or task_id.lower()
     return title, slug
 
 
@@ -430,12 +556,48 @@ def _dedupe_validated_paths(paths: Sequence[str]) -> list[str]:
 def _clamp_request_timeout(timeout_sec: float | None) -> int | None:
     if timeout_sec is None:
         return None
-    clamped = int(round(timeout_sec))
-    return max(30, min(7200, clamped))
+    return max(30, min(7200, int(round(timeout_sec))))
 
 
 def _is_python_verify_cmd(verify_cmd: str) -> bool:
     return _PYTHON_VERIFY_CMD_RE.search(verify_cmd) is not None
+
+
+_CODING_ERROR_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Coding runner authentication error",
+        (
+            "401",
+            "403",
+            "unauthorized",
+            "forbidden",
+            "authentication",
+            "invalid api key",
+            "bad credentials",
+            "login required",
+        ),
+    ),
+    (
+        "Coding runner missing dependency or binary",
+        (
+            "not found in path",
+            "no such file or directory",
+            "command not found",
+            "missing dependency",
+        ),
+    ),
+    (
+        "Coding runner CLI incompatibility error",
+        (
+            "unsupported",
+            "unrecognized option",
+            "unknown option",
+            "invalid option",
+            "cli",
+            "incompatib",
+        ),
+    ),
+)
 
 
 def _classify_coding_error(exc: Exception, *, timed_out: bool, cancelled: bool) -> str:
@@ -445,42 +607,11 @@ def _classify_coding_error(exc: Exception, *, timed_out: bool, cancelled: bool) 
         return f"Coding timed out: {exc}"
     detail = str(exc).strip() or type(exc).__name__
     lower = detail.lower()
-    if any(
-        tok in lower
-        for tok in (
-            "401",
-            "403",
-            "unauthorized",
-            "forbidden",
-            "authentication",
-            "invalid api key",
-            "bad credentials",
-            "login required",
-        )
-    ):
-        return f"Coding runner authentication error: {detail}"
-    if isinstance(exc, FileNotFoundError) or any(
-        tok in lower
-        for tok in (
-            "not found in path",
-            "no such file or directory",
-            "command not found",
-            "missing dependency",
-        )
-    ):
+    if isinstance(exc, FileNotFoundError):
         return f"Coding runner missing dependency or binary: {detail}"
-    if any(
-        tok in lower
-        for tok in (
-            "unsupported",
-            "unrecognized option",
-            "unknown option",
-            "invalid option",
-            "cli",
-            "incompatib",
-        )
-    ):
-        return f"Coding runner CLI incompatibility error: {detail}"
+    for label, tokens in _CODING_ERROR_PATTERNS:
+        if any(tok in lower for tok in tokens):
+            return f"{label}: {detail}"
     if isinstance(exc, (RunnerExecutionError, OSError)):
         return f"Coding runner infrastructure error: {detail}"
     return f"Coding runner failed: {detail}"
@@ -488,17 +619,14 @@ def _classify_coding_error(exc: Exception, *, timed_out: bool, cancelled: bool) 
 
 def _is_worktree_clean(sandbox: WorkspaceSandbox, worktree_path: Path) -> bool:
     if isinstance(sandbox, GitWorktreeSandbox):
-        status = sandbox._run_git(
-            [
-                "status",
-                "--porcelain",
-                "--ignored=matching",
-                "--untracked-files=all",
-            ],
-            cwd=worktree_path,
-            check=True,
-        ).stdout
-        return status == ""
+        return (
+            sandbox._run_git(
+                ["status", "--porcelain", "--ignored=matching", "--untracked-files=all"],
+                cwd=worktree_path,
+                check=True,
+            ).stdout
+            == ""
+        )
     return True
 
 
@@ -510,7 +638,6 @@ def _run_verify_isolated(
     stop_event: threading.Event | None,
     cache_dir: Path,
 ) -> CommandExecutionResult:
-    """Run `verify_cmd` with an isolated per-task `cache_dir` when supported by `sandbox`."""
     if isinstance(sandbox, GitWorktreeSandbox):
         return sandbox.run_verify_with_cache(
             worktree_path,
@@ -534,21 +661,14 @@ def _check_worktree_branch_attached(
     worktree_path: Path,
     branch_name: str,
 ) -> tuple[bool, str]:
-    """Verify `worktree_path` is symbolically attached to `refs/heads/<branch_name>`."""
     expected_ref = f"refs/heads/{branch_name}"
     if isinstance(sandbox, GitWorktreeSandbox):
         try:
             actual_ref = sandbox.get_symbolic_head_ref(worktree_path)
         except (WorkspaceError, OSError) as exc:
-            return (
-                False,
-                f"Failed to inspect worktree symbolic HEAD for {expected_ref!r}: {exc}",
-            )
+            return False, f"Failed to inspect worktree symbolic HEAD for {expected_ref!r}: {exc}"
         if actual_ref is None:
-            return (
-                False,
-                f"Worktree HEAD is detached; expected symbolic branch {expected_ref!r}.",
-            )
+            return False, f"Worktree HEAD is detached; expected symbolic branch {expected_ref!r}."
         if actual_ref != expected_ref:
             return (
                 False,
@@ -565,20 +685,15 @@ def _check_candidate_commit_integrity(
     base_sha: str,
     expected_head_sha: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify symbolic branch attachment, branch tip SHA match, and `base_sha` ancestry."""
     attached_ok, attached_reason = _check_worktree_branch_attached(
         sandbox, worktree_path, branch_name
     )
     if not attached_ok:
         return False, attached_reason
-
     try:
         actual_branch_sha = sandbox.resolve_local_branch_sha(branch_name)
     except (WorkspaceError, OSError) as exc:
-        return (
-            False,
-            f"Candidate branch {branch_name!r} could not be resolved: {exc}",
-        )
+        return False, f"Candidate branch {branch_name!r} could not be resolved: {exc}"
     if expected_head_sha is not None and actual_branch_sha != expected_head_sha:
         return (
             False,
@@ -595,7 +710,6 @@ def _check_candidate_commit_integrity(
 
 
 def _ensure_owner_rwx_dir(path: Path) -> None:
-    """Restore owner `rwx` permissions on a non-symlink directory (e.g. Go `GOMODCACHE`)."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return
@@ -606,7 +720,7 @@ def _ensure_owner_rwx_dir(path: Path) -> None:
 
 
 def _safe_remove_task_cache(store: SoloStore, task_id: str) -> None:
-    """Safely remove `<repo-state>/caches/<task_id>` without blind `shutil.rmtree`."""
+    """Safely remove `<repo-state>/caches/<task_id>` without recursive directory helpers."""
     normalized = normalize_solo_task_id(task_id)
     cache_dir = store.task_cache_dir(normalized, create=False)
     if cache_dir.is_symlink():
@@ -623,12 +737,9 @@ def _safe_remove_task_cache(store: SoloStore, task_id: str) -> None:
             f"Refusing to remove task cache {resolved_cache}: not a direct child of "
             f"{resolved_caches_root}"
         )
-    resolved_repo = store.repo_root.resolve()
-    if resolved_cache.is_relative_to(resolved_repo):
+    if resolved_cache.is_relative_to(store.repo_root.resolve()):
         raise SoloLandingError(f"Refusing to remove task cache inside repository: {resolved_cache}")
 
-    # Restore owner rwx on non-symlink directories top-down before unlinking
-    # so read-only caches (e.g. Go GOMODCACHE 0555 dirs / 0444 files) clean cleanly.
     _ensure_owner_rwx_dir(resolved_cache)
     for dirpath, dirnames, _filenames in os.walk(resolved_cache, topdown=True, followlinks=False):
         current = Path(dirpath)
@@ -646,6 +757,53 @@ def _safe_remove_task_cache(store: SoloStore, task_id: str) -> None:
             else:
                 os.rmdir(sub)
     os.rmdir(resolved_cache)
+
+
+def _detect_tree_oid_stagnation(
+    *,
+    round_num: int,
+    current_tree_oid: str,
+    base_tree_oid: str,
+    last_committed_tree_oid: str | None,
+    seen_tree_oids: dict[str, int],
+) -> str | None:
+    """Return a deterministic stagnation reason if an autofix commit reverted or oscillated."""
+    if current_tree_oid == base_tree_oid:
+        return (
+            f"Stagnation guard tripped: Auto-Fix round {round_num} reverted all changes "
+            f"back to base tree {base_tree_oid[:12]}."
+        )
+    if last_committed_tree_oid is not None and current_tree_oid == last_committed_tree_oid:
+        return (
+            f"Stagnation guard tripped: Auto-Fix round {round_num} produced an empty or "
+            f"tree-equivalent commit (tree OID {current_tree_oid[:12]} unchanged)."
+        )
+    if current_tree_oid in seen_tree_oids:
+        prior_round = seen_tree_oids[current_tree_oid]
+        return (
+            f"Stagnation guard tripped: Auto-Fix round {round_num} reverted worktree to "
+            f"prior tree OID {current_tree_oid[:12]} from round {prior_round} "
+            "(A -> B -> A oscillation)."
+        )
+    return None
+
+
+def _is_prior_ledger_closed(
+    *,
+    round_num: int,
+    frozen_ledger: Sequence[ReviewFinding],
+    blocking: Sequence[ReviewFinding],
+    rev_res: ReviewResult,
+) -> bool:
+    prior_ids = {f.id for f in frozen_ledger} | {
+        f.origin_finding_id for f in frozen_ledger if f.origin_finding_id
+    }
+    prior_fps = {normalize_finding_fingerprint(f) for f in frozen_ledger}
+    still_open = any(
+        (f.origin_finding_id in prior_ids) or (normalize_finding_fingerprint(f) in prior_fps)
+        for f in blocking
+    )
+    return bool(round_num >= 1 and frozen_ledger and rev_res.ledger_resolutions and not still_open)
 
 
 class _ProgressEmitter:
@@ -707,10 +865,6 @@ class _ProgressEmitter:
         caller_stop_event: threading.Event | None,
         timeout_sec: float,
     ) -> Iterator[tuple[threading.Event, threading.Event]]:
-        """Bind a per-stage deadline timer and heartbeat loop to a combined `stop_event`.
-
-        Yields `(combined_stop_event, stage_timed_out_event)`.
-        """
         stage_timed_out = threading.Event()
         stage_done = threading.Event()
         combined = combine_stop_events(caller_stop_event, stage_timed_out)
@@ -755,6 +909,85 @@ class _ProgressEmitter:
                 hb_thread.join(timeout=0.5)
 
 
+@dataclass
+class _SoloLoopState:
+    """Mutable execution state carried across Solo frozen-commit loop stages."""
+
+    store: SoloStore
+    options: SoloRunOptions
+    repo_root: Path
+    sandbox: WorkspaceSandbox
+    coding_inst: AgentRunner
+    review_orchestrator: ReviewOrchestrator | None
+    review_policy: ReviewPolicyConfig
+    spec: SpecContract
+    emitter: _ProgressEmitter
+    stop_event: threading.Event | None
+    task_id: str
+    title: str
+    branch_name: str
+    base_sha: str
+    base_tree_oid: str
+    worktree_path: Path
+    task_cache_dir: Path
+    verify_cmd: str | None
+    authorized_protected_paths: list[str]
+    is_simulated: bool
+    total_deadline: float
+    record: SoloTaskRecord
+
+    round_num: int = 0
+    head_sha: str = ""
+    committed_snapshot: str = ""
+    changed_files: list[str] = field(default_factory=list)
+    prev_head_sha: str | None = None
+    frozen_ledger: list[ReviewFinding] = field(default_factory=list)
+    round_blocking_counts: list[int] = field(default_factory=list)
+    round_fingerprints: list[set[str]] = field(default_factory=list)
+    round_prior_ledger_closed: list[bool] = field(default_factory=list)
+    seen_tree_oids: dict[str, int] = field(default_factory=dict)
+    last_committed_tree_oid: str | None = None
+    last_verify_fp: str | None = None
+    coding_session_ref: str | None = None
+    prior_findings_for_autofix: list[ReviewFinding] = field(default_factory=list)
+    verify_failure_for_autofix: str = ""
+    review_rounds: int = 0
+    completed_autofix_rounds: int = 0
+
+    def remaining_total_sec(self) -> float:
+        return self.total_deadline - time.monotonic()
+
+    def is_stopped(self) -> bool:
+        return bool(self.stop_event is not None and self.stop_event.is_set())
+
+    def save(self, **updates: Any) -> SoloTaskRecord:
+        updates.setdefault("duration_ms", self.emitter.elapsed_ms())
+        self.record = self.store.save_task(self.record.model_copy(update=updates))
+        return self.record
+
+    def finish(self, **updates: Any) -> SoloTaskRecord:
+        final = self.save(**updates)
+        self.emitter.emit(
+            "done",
+            final.failure_reason or f"Solo task {self.task_id} finished with {final.status.value}.",
+            round_num=final.autofix_rounds,
+            status=final.status,
+            head_sha=final.head_sha,
+        )
+        return final
+
+    def finish_attention(self, reason: str, **extra: Any) -> SoloTaskRecord:
+        updates: dict[str, Any] = {
+            "status": SoloTaskStatus.NEEDS_ATTENTION,
+            "head_sha": self.head_sha,
+            "review_rounds": self.review_rounds,
+            "autofix_rounds": self.completed_autofix_rounds,
+            "failure_reason": reason,
+            **extra,
+        }
+        return self.finish(**updates)
+
+
 class SoloTaskRunner:
     """Pure, zero-pollution, fail-closed L0 Solo frozen-commit quality loop runner."""
 
@@ -780,108 +1013,14 @@ class SoloTaskRunner:
         options: SoloRunOptions,
         env: DetectedSoloEnvironment,
     ) -> tuple[str, str | None]:
-        if options.coding_runner is not None:
-            coding_name = _normalize_runner_name(options.coding_runner)
-        elif self._injected_coding_runner is not None:
-            coding_name = _normalize_runner_name(infer_runner_kind(self._injected_coding_runner))
-        elif env.recommended_runner is not None:
-            coding_name = _normalize_runner_name(env.recommended_runner)
-        else:
-            raise SoloPreconditionError(
-                "No available coding runner detected. Pass an explicit runner "
-                "(e.g. `codex`, `antigravity`, or `mock`) or install a supported CLI."
-            )
-
-        if coding_name == RunnerKind.ORCA.value:
-            raise SoloPreconditionError(
-                "Orca runner is not supported in L0 Solo mode; choose a headless runner."
-            )
-
-        review_name: str | None
-        if options.skip_review:
-            review_name = None
-        elif options.review_runner is not None:
-            review_name = _normalize_runner_name(options.review_runner)
-        elif self._injected_review_runner is not None:
-            review_name = _normalize_runner_name(infer_runner_kind(self._injected_review_runner))
-        elif coding_name == RunnerKind.MOCK.value:
-            review_name = RunnerKind.MOCK.value
-        elif self._injected_coding_runner is not None:
-            review_name = coding_name
-        elif env.recommended_review_runner is not None:
-            review_name = _normalize_runner_name(env.recommended_review_runner)
-        else:
-            review_name = coding_name
-
-        if review_name == RunnerKind.ORCA.value:
-            raise SoloPreconditionError(
-                "Independent review cannot use 'orca'; choose a headless review runner."
-            )
-        return coding_name, review_name
-
-    def _resolve_verify_settings(
-        self,
-        options: SoloRunOptions,
-        env: DetectedSoloEnvironment,
-    ) -> tuple[str | None, str]:
-        if options.skip_verify:
-            return None, "none"
-        if options.verify_cmd is not None:
-            cleaned = options.verify_cmd.strip() or None
-            if cleaned is None:
-                return None, "none"
-            source = (options.verify_cmd_source or "cli").strip() or "cli"
-            return cleaned, source
-        if env.explicit_verify_cmd:
-            return env.explicit_verify_cmd, ".forgecruise/config.yaml"
-        if env.recommended_verify is not None:
-            return env.recommended_verify.command, env.recommended_verify.source
-        return None, "none"
-
-    def _trust_record_matches(
-        self,
-        candidate: SoloTrustRecord,
-        *,
-        verify_cmd_source: str,
-        verify_cmd: str | None,
-        verify_config_fingerprint: str,
-        coding_runner: str,
-        review_runner: str | None,
-    ) -> bool:
-        try:
-            candidate_common = Path(candidate.repo_common_dir).resolve()
-        except OSError:
-            return False
-        return (
-            candidate_common == self.store.repo_common_dir
-            and candidate.verify_cmd_source == verify_cmd_source
-            and candidate.verify_cmd == verify_cmd
-            and candidate.verify_config_fingerprint == verify_config_fingerprint
-            and _normalize_runner_name(candidate.coding_runner) == coding_runner
-            and (
-                _normalize_runner_name(candidate.review_runner)
-                if candidate.review_runner is not None
-                else None
-            )
-            == review_runner
+        return resolve_solo_runners(
+            coding_runner=options.coding_runner,
+            review_runner=options.review_runner,
+            env=env,
+            skip_review=options.skip_review,
+            injected_coding_runner=self._injected_coding_runner,
+            injected_review_runner=self._injected_review_runner,
         )
-
-    def _runner_requires_consent(
-        self,
-        runner_name: str | None,
-        runner_instance: AgentRunner | None,
-        capabilities: dict[str, RunnerCapabilities],
-    ) -> bool:
-        if runner_name is None:
-            return False
-        if runner_name == RunnerKind.ANTIGRAVITY.value:
-            return True
-        if runner_instance is not None and getattr(
-            runner_instance, "requires_explicit_consent", False
-        ):
-            return True
-        caps = capabilities.get(runner_name)
-        return bool(caps is not None and caps.requires_explicit_consent)
 
     def _enforce_trust_gates(
         self,
@@ -894,56 +1033,37 @@ class SoloTaskRunner:
         verify_cmd_source: str,
         verify_config_fingerprint: str,
     ) -> bool:
-        """Fail closed unless auto-approving providers & repo-sourced verify commands are trusted.
-
-        Returns effective `explicit_consent` boolean for runner construction.
-        """
-        trust_matched = False
-        if options.trust_record is not None:
-            trust_matched = self._trust_record_matches(
-                options.trust_record,
-                verify_cmd_source=verify_cmd_source,
-                verify_cmd=verify_cmd,
-                verify_config_fingerprint=verify_config_fingerprint,
-                coding_runner=coding_runner_name,
-                review_runner=review_runner_name,
-            )
-        else:
-            stored = self.store.load_trust()
-            if stored is not None:
-                trust_matched = self._trust_record_matches(
-                    stored,
-                    verify_cmd_source=verify_cmd_source,
-                    verify_cmd=verify_cmd,
-                    verify_config_fingerprint=verify_config_fingerprint,
-                    coding_runner=coding_runner_name,
-                    review_runner=review_runner_name,
-                )
-
-        needs_consent = self._runner_requires_consent(
-            coding_runner_name, self._injected_coding_runner, env.runner_capabilities
-        ) or self._runner_requires_consent(
-            review_runner_name, self._injected_review_runner, env.runner_capabilities
+        """Fail closed unless providers & repo-sourced verify commands are trusted."""
+        assessment = evaluate_solo_trust_requirement(
+            repo_common_dir=self.store.repo_common_dir,
+            trust_record=(
+                options.trust_record
+                if options.trust_record is not None
+                else self.store.load_trust()
+            ),
+            capabilities=env.runner_capabilities,
+            coding_runner=coding_runner_name,
+            review_runner=review_runner_name,
+            verify_cmd=verify_cmd,
+            verify_cmd_source=verify_cmd_source,
+            verify_config_fingerprint=verify_config_fingerprint,
+            coding_instance=self._injected_coding_runner,
+            review_instance=self._injected_review_runner,
         )
-        effective_consent = bool(options.explicit_runner_consent or trust_matched)
-        if needs_consent and not effective_consent:
+        effective_consent = bool(options.explicit_runner_consent or assessment.trust_matched)
+        if assessment.needs_runner_consent and not effective_consent:
             raise SoloTrustError(
                 "Refusing to run auto-approving runner without explicit user consent "
                 f"(coding_runner={coding_runner_name!r}, review_runner={review_runner_name!r}). "
                 "Provide explicit consent or a matching SoloTrustRecord."
             )
-
-        is_repo_sourced_verify = (
-            verify_cmd is not None and verify_cmd_source not in _UNTRUSTED_FREE_VERIFY_SOURCES
-        )
-        if is_repo_sourced_verify and not trust_matched:
+        if assessment.is_repo_sourced_verify and not assessment.trust_matched:
             raise SoloTrustError(
                 f"Refusing to execute unapproved repo-sourced verify_cmd {verify_cmd!r} "
                 f"(source={verify_cmd_source!r}, fingerprint={verify_config_fingerprint[:12]}). "
                 "Approve and persist a matching SoloTrustRecord or pass an explicit CLI "
                 "verify_cmd / skip_verify=True."
             )
-
         return effective_consent
 
     def _instantiate_runners(
@@ -986,14 +1106,12 @@ class SoloTaskRunner:
             except ConfigError as exc:
                 raise SoloTrustError(str(exc)) from exc
 
-        coding_inst = self._injected_coding_runner
-        if coding_inst is None:
-            coding_inst = _build_one(
-                coding_runner_name,
-                for_review=False,
-                model=options.coding_model,
-                effort=options.coding_effort,
-            )
+        coding_inst = self._injected_coding_runner or _build_one(
+            coding_runner_name,
+            for_review=False,
+            model=options.coding_model,
+            effort=options.coding_effort,
+        )
 
         review_inst: AgentRunner | None
         if options.skip_review or review_runner_name is None:
@@ -1009,8 +1127,565 @@ class SoloTaskRunner:
                 model=options.review_model,
                 effort=options.review_effort,
             )
-
         return coding_inst, review_inst
+
+    def _run_coding_stage(self, st: _SoloLoopState) -> SoloTaskRecord | None:
+        if st.is_stopped():
+            return st.finish_attention("Cancelled by stop signal.")
+        rem = st.remaining_total_sec()
+        if rem <= 0:
+            return st.finish_attention(
+                f"Total wall-clock budget exhausted ({st.options.total_timeout_sec}s)."
+            )
+
+        is_autofix = st.round_num >= 1
+        phase_name = "autofix" if is_autofix else "coding"
+        before_snapshot: str | None = None
+        if is_autofix:
+            st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
+            before_snapshot = st.sandbox.snapshot_worktree_state(st.worktree_path)
+
+        st.emitter.emit(
+            phase_name,
+            (
+                f"Starting Auto-Fix round {st.round_num}/{st.options.max_autofix_rounds}."
+                if is_autofix
+                else f"Starting initial coding for {st.task_id}."
+            ),
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+
+        stage_timeout = min(st.options.coding_timeout_sec, rem)
+        req = CodingRequest(
+            run_id=st.task_id,
+            spec=st.spec,
+            worktree_path=st.worktree_path,
+            base_sha=st.base_sha,
+            round_num=st.round_num,
+            is_autofix=is_autofix,
+            prior_findings=list(st.prior_findings_for_autofix),
+            verify_failure_output=st.verify_failure_for_autofix,
+            session_ref=st.coding_session_ref,
+            timeout_sec=_clamp_request_timeout(stage_timeout),
+            model=st.spec.coding_model,
+            effort=st.spec.coding_effort,
+        )
+
+        coding_res: CodingResult | None = None
+        coding_exc: Exception | None = None
+        with st.emitter.stage_guard(
+            phase=phase_name,
+            round_num=st.round_num,
+            head_sha=st.head_sha,
+            caller_stop_event=st.stop_event,
+            timeout_sec=stage_timeout,
+        ) as (stage_stop, stage_timed_out):
+            try:
+                coding_res = call_with_optional_stop_event(
+                    st.coding_inst.run_coding, req, [], stop_event=stage_stop
+                )
+            except Exception as exc:
+                coding_exc = exc
+
+        cancelled = st.is_stopped()
+        timed_out = stage_timed_out.is_set()
+        if coding_exc is not None or cancelled or timed_out:
+            if coding_exc is not None:
+                reason = _classify_coding_error(
+                    coding_exc, timed_out=timed_out, cancelled=cancelled
+                )
+            elif cancelled:
+                reason = f"Cancelled by stop signal during {phase_name}."
+            else:
+                reason = (
+                    f"{'Auto-Fix' if is_autofix else 'Coding'} stage exceeded "
+                    f"wall-clock budget ({stage_timeout:.1f}s)."
+                )
+            return st.finish_attention(reason)
+
+        assert coding_res is not None
+        if coding_res.session_ref:
+            st.coding_session_ref = coding_res.session_ref
+        if is_autofix:
+            st.completed_autofix_rounds = st.round_num
+
+        ok, reason = _check_candidate_commit_integrity(
+            st.sandbox, st.worktree_path, branch_name=st.branch_name, base_sha=st.base_sha
+        )
+        if not ok:
+            return st.finish_attention(f"Refusing to commit candidate snapshot: {reason}")
+
+        if (
+            is_autofix
+            and before_snapshot is not None
+            and st.sandbox.snapshot_worktree_state(st.worktree_path) == before_snapshot
+        ):
+            return st.finish_attention(
+                f"Stagnation guard tripped: Auto-Fix round {st.round_num} "
+                "made zero worktree changes."
+            )
+        return None
+
+    def _commit_and_check_stagnation(self, st: _SoloLoopState) -> SoloTaskRecord | None:
+        st.emitter.emit(
+            "commit",
+            f"Committing frozen candidate snapshot (round {st.round_num}).",
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+        commit_msg = (
+            f"solo: {st.title} ({st.task_id})"
+            if st.round_num == 0
+            else f"fix: address solo feedback ({st.task_id} round {st.round_num})"
+        )
+        new_head_sha = st.sandbox.commit_all(st.worktree_path, commit_msg)
+        ok, reason = _check_candidate_commit_integrity(
+            st.sandbox,
+            st.worktree_path,
+            branch_name=st.branch_name,
+            base_sha=st.base_sha,
+            expected_head_sha=new_head_sha,
+        )
+        if not ok:
+            return st.finish_attention(f"Candidate commit integrity check failed: {reason}")
+
+        current_tree_oid = st.sandbox.get_tree_oid(st.worktree_path, "HEAD")
+        if st.round_num == 0 and (
+            new_head_sha == st.base_sha or current_tree_oid == st.base_tree_oid
+        ):
+            return st.finish(
+                status=SoloTaskStatus.NO_CHANGES,
+                no_changes=True,
+                head_sha=st.base_sha,
+                path_guard_status=SoloGateStatus.SKIPPED,
+                existing_test_guard_status=SoloGateStatus.SKIPPED,
+                review_status=SoloGateStatus.SKIPPED,
+                verify_status=SoloGateStatus.SKIPPED,
+                changed_files=[],
+                added_test_files=[],
+                touched_existing_test_files=[],
+                verification_control_files=[],
+                remaining_findings=[],
+                review_rounds=st.review_rounds,
+                autofix_rounds=st.completed_autofix_rounds,
+                failure_reason=None,
+            )
+
+        if st.round_num >= 1:
+            stagnation = _detect_tree_oid_stagnation(
+                round_num=st.round_num,
+                current_tree_oid=current_tree_oid,
+                base_tree_oid=st.base_tree_oid,
+                last_committed_tree_oid=st.last_committed_tree_oid,
+                seen_tree_oids=st.seen_tree_oids,
+            )
+            if stagnation is not None:
+                return st.finish_attention(stagnation, head_sha=new_head_sha)
+
+        st.seen_tree_oids[current_tree_oid] = st.round_num
+        st.last_committed_tree_oid = current_tree_oid
+        st.head_sha = new_head_sha
+        st.committed_snapshot = st.sandbox.snapshot_worktree_state(st.worktree_path)
+        st.save(
+            head_sha=st.head_sha,
+            path_guard_status=SoloGateStatus.PENDING,
+            existing_test_guard_status=SoloGateStatus.PENDING,
+            review_status=SoloGateStatus.PENDING,
+            verify_status=SoloGateStatus.PENDING,
+            autofix_rounds=st.completed_autofix_rounds,
+            review_rounds=st.review_rounds,
+        )
+        return None
+
+    def _run_guards_stage(self, st: _SoloLoopState) -> SoloTaskRecord | None:
+        st.emitter.emit(
+            "path_guard",
+            f"Checking path boundaries on {st.head_sha[:12]}.",
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+        boundary = st.sandbox.check_path_boundaries(st.worktree_path, st.base_sha, st.spec)
+        changed_files = list(boundary.changed_files)
+        if not boundary.passed:
+            return st.finish(
+                status=SoloTaskStatus.BOUNDARY_BLOCKED,
+                head_sha=st.head_sha,
+                path_guard_status=SoloGateStatus.BLOCKED,
+                existing_test_guard_status=SoloGateStatus.PENDING,
+                review_status=SoloGateStatus.PENDING,
+                verify_status=SoloGateStatus.PENDING,
+                changed_files=changed_files,
+                review_rounds=st.review_rounds,
+                autofix_rounds=st.completed_autofix_rounds,
+                failure_reason=boundary.reason or "Path boundary violation.",
+            )
+
+        st.emitter.emit(
+            "test_guard",
+            f"Inspecting test and verification control changes on {st.head_sha[:12]}.",
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+        name_status = st.sandbox.get_diff_name_status(st.worktree_path, st.base_sha, st.head_sha)
+        if not changed_files:
+            changed_files = sorted({path for _status, path in name_status})
+        tamper = evaluate_test_tamper_guard(
+            name_status,
+            authorized_protected_paths=st.authorized_protected_paths,
+            authorize_all=st.options.authorize_test_tamper,
+        )
+        if not tamper.passed:
+            return st.finish(
+                status=SoloTaskStatus.TEST_TAMPER_BLOCKED,
+                head_sha=st.head_sha,
+                path_guard_status=SoloGateStatus.PASSED,
+                existing_test_guard_status=SoloGateStatus.BLOCKED,
+                review_status=SoloGateStatus.PENDING,
+                verify_status=SoloGateStatus.PENDING,
+                changed_files=changed_files,
+                added_test_files=tamper.added_test_files,
+                touched_existing_test_files=tamper.touched_existing_test_files,
+                verification_control_files=tamper.verification_control_files,
+                review_rounds=st.review_rounds,
+                autofix_rounds=st.completed_autofix_rounds,
+                failure_reason=tamper.reason,
+            )
+
+        st.changed_files = changed_files
+        st.save(
+            head_sha=st.head_sha,
+            path_guard_status=SoloGateStatus.PASSED,
+            existing_test_guard_status=SoloGateStatus.PASSED,
+            changed_files=changed_files,
+            added_test_files=tamper.added_test_files,
+            touched_existing_test_files=tamper.touched_existing_test_files,
+            verification_control_files=tamper.verification_control_files,
+        )
+        # Scrub untracked/gitignored files AFTER guards so Review/Verify see only frozen head_sha.
+        st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
+        return None
+
+    def _run_review_stage(self, st: _SoloLoopState) -> tuple[SoloTaskRecord | None, bool]:
+        """Run Step 5 review. Returns `(terminal_record, should_continue_autofix)`."""
+        if st.review_orchestrator is None:
+            st.save(
+                review_status=SoloGateStatus.SKIPPED,
+                remaining_findings=[],
+                review_rounds=st.review_rounds,
+                autofix_rounds=st.completed_autofix_rounds,
+            )
+            return None, False
+
+        if st.is_stopped():
+            return st.finish_attention("Cancelled by stop signal before review."), False
+        rem = st.remaining_total_sec()
+        if rem <= 0:
+            return st.finish_attention(
+                f"Total wall-clock budget exhausted before review "
+                f"({st.options.total_timeout_sec}s)."
+            ), False
+
+        st.emitter.emit(
+            "review",
+            f"Running 0-Lessons independent review on {st.head_sha[:12]} (round {st.round_num}).",
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+        diff_text, diff_files = st.sandbox.get_diff_between(
+            st.worktree_path, st.base_sha, st.head_sha
+        )
+        stage_timeout = min(st.options.review_timeout_sec, rem)
+        review_spec = st.spec.model_copy(
+            update={"review_timeout_sec": _clamp_request_timeout(stage_timeout)}
+        )
+
+        rev_res: ReviewResult | None = None
+        rev_exc: Exception | None = None
+        with st.emitter.stage_guard(
+            phase="review",
+            round_num=st.round_num,
+            head_sha=st.head_sha,
+            caller_stop_event=st.stop_event,
+            timeout_sec=stage_timeout,
+        ) as (review_stop, review_timed_out):
+            try:
+                rev_res = st.review_orchestrator.execute_review(
+                    run_id=st.task_id,
+                    spec=review_spec,
+                    worktree_path=st.worktree_path,
+                    base_sha=st.base_sha,
+                    head_sha=st.head_sha,
+                    round_num=st.round_num,
+                    diff_text=diff_text,
+                    changed_files=st.changed_files or diff_files,
+                    stage="solo",
+                    prev_head_sha=st.prev_head_sha,
+                    prior_findings=st.frozen_ledger,
+                    stop_event=review_stop,
+                )
+            except Exception as exc:
+                rev_exc = exc
+
+        st.review_rounds += 1
+        cancelled = st.is_stopped()
+        timed_out = review_timed_out.is_set()
+        if rev_exc is not None or cancelled or timed_out:
+            if isinstance(rev_exc, ReadOnlyReviewViolationError):
+                reason = f"Read-only review violation: {rev_exc}"
+            elif rev_exc is not None:
+                reason = f"Independent review failed: {rev_exc}"
+            elif cancelled:
+                reason = "Independent review cancelled by stop signal."
+            else:
+                reason = f"Independent review exceeded wall-clock budget ({stage_timeout:.1f}s)."
+            return st.finish_attention(reason, review_status=SoloGateStatus.FAILED), False
+
+        assert rev_res is not None
+        if rev_res.completion_status != ReviewCompletionStatus.COMPLETE:
+            diag = (
+                rev_res.incomplete_reason
+                or rev_res.summary
+                or (
+                    f"Independent review returned non-complete status "
+                    f"'{rev_res.completion_status.value}'."
+                )
+            )
+            return st.finish_attention(
+                diag,
+                review_status=SoloGateStatus.FAILED,
+                remaining_findings=list(rev_res.findings),
+            ), False
+
+        blocking = build_issue_ledger(rev_res.findings)
+        prior_closed = _is_prior_ledger_closed(
+            round_num=st.round_num,
+            frozen_ledger=st.frozen_ledger,
+            blocking=blocking,
+            rev_res=rev_res,
+        )
+        st.prev_head_sha = st.head_sha
+        st.frozen_ledger = blocking
+        st.round_blocking_counts.append(len(blocking))
+        st.round_fingerprints.append({normalize_finding_fingerprint(f) for f in blocking})
+        st.round_prior_ledger_closed.append(prior_closed)
+
+        if blocking:
+            if st.review_policy.enforce_monotonic_convergence:
+                prog_ok, prog_reason = evaluate_convergence_progress(
+                    st.round_blocking_counts,
+                    st.round_fingerprints,
+                    max_stagnant_rounds=st.review_policy.max_stagnant_rounds,
+                    round_prior_ledger_closed=st.round_prior_ledger_closed,
+                )
+                if not prog_ok:
+                    return st.finish_attention(
+                        prog_reason,
+                        review_status=SoloGateStatus.FAILED,
+                        remaining_findings=blocking,
+                    ), False
+
+            if st.round_num >= st.options.max_autofix_rounds:
+                titles = ", ".join(f.title for f in blocking[:3])
+                return st.finish_attention(
+                    f"Circuit breaker tripped after {st.round_num} autofix "
+                    f"round(s); unresolved review findings: {titles}",
+                    review_status=SoloGateStatus.FAILED,
+                    remaining_findings=blocking,
+                ), False
+
+            if st.is_stopped():
+                return st.finish_attention(
+                    "Cancelled by stop signal before starting Auto-Fix.",
+                    review_status=SoloGateStatus.FAILED,
+                    remaining_findings=blocking,
+                ), False
+
+            st.prior_findings_for_autofix = blocking
+            st.verify_failure_for_autofix = ""
+            st.round_num += 1
+            st.save(
+                review_status=SoloGateStatus.FAILED,
+                remaining_findings=blocking,
+                review_rounds=st.review_rounds,
+                autofix_rounds=st.completed_autofix_rounds,
+            )
+            return None, True
+
+        st.save(
+            review_status=SoloGateStatus.PASSED,
+            remaining_findings=[],
+            review_rounds=st.review_rounds,
+            autofix_rounds=st.completed_autofix_rounds,
+        )
+        return None, False
+
+    def _assert_branch_integrity(
+        self, st: _SoloLoopState, *, expect_head: bool = True
+    ) -> tuple[bool, str]:
+        return _check_candidate_commit_integrity(
+            st.sandbox,
+            st.worktree_path,
+            branch_name=st.branch_name,
+            base_sha=st.base_sha,
+            expected_head_sha=st.head_sha if expect_head else None,
+        )
+
+    def _run_verify_stage(self, st: _SoloLoopState) -> SoloTaskRecord | None:
+        """Run Step 6 verification. Returns terminal record or None to continue Auto-Fix."""
+        ok, reason = self._assert_branch_integrity(st)
+        if st.verify_cmd is None:
+            if not ok:
+                return st.finish_attention(
+                    f"Worktree branch integrity check failed before completion: {reason}",
+                    verify_status=SoloGateStatus.SKIPPED,
+                )
+            return st.finish(
+                status=SoloTaskStatus.SIMULATED
+                if st.is_simulated
+                else SoloTaskStatus.READY_UNVERIFIED,
+                verify_status=SoloGateStatus.SKIPPED,
+                failure_reason=None,
+            )
+
+        # 6a. Worktree cleanliness & frozen HEAD precheck
+        if not ok:
+            return st.finish_attention(
+                f"Worktree cleanliness precheck failed before verify on "
+                f"{st.head_sha[:12]}: {reason}",
+                verify_status=SoloGateStatus.BLOCKED,
+            )
+        actual_head = st.sandbox.get_head_sha(st.worktree_path)
+        if (
+            actual_head != st.head_sha
+            or st.sandbox.snapshot_worktree_state(st.worktree_path) != st.committed_snapshot
+            or not _is_worktree_clean(st.sandbox, st.worktree_path)
+        ):
+            return st.finish_attention(
+                f"Worktree cleanliness precheck failed before verify on "
+                f"{st.head_sha[:12]} (actual HEAD {actual_head[:12]}).",
+                verify_status=SoloGateStatus.BLOCKED,
+            )
+
+        # 6b. Python import-origin precheck (when applicable)
+        if _is_python_verify_cmd(st.verify_cmd) and not st.options.allow_python_import_shadowing:
+            hard_shadow = [
+                w
+                for w in check_python_import_shadowing(st.repo_root, worktree_path=st.worktree_path)
+                if "shadow worktree imports" in w
+            ]
+            if hard_shadow:
+                return st.finish_attention(
+                    "Python import-origin precheck failed: " + "; ".join(hard_shadow),
+                    verify_status=SoloGateStatus.BLOCKED,
+                )
+
+        if st.is_stopped():
+            return st.finish_attention("Cancelled by stop signal before verification.")
+        rem = st.remaining_total_sec()
+        if rem <= 0:
+            return st.finish_attention(
+                f"Total wall-clock budget exhausted before verification "
+                f"({st.options.total_timeout_sec}s)."
+            )
+
+        st.emitter.emit(
+            "verify",
+            f"Executing verification on frozen {st.head_sha[:12]}: {st.verify_cmd}",
+            round_num=st.round_num,
+            status=SoloTaskStatus.RUNNING,
+            head_sha=st.head_sha,
+        )
+        stage_timeout = min(st.options.verify_timeout_sec, rem)
+        cmd_res: CommandExecutionResult | None = None
+        verify_exc: Exception | None = None
+        with st.emitter.stage_guard(
+            phase="verify",
+            round_num=st.round_num,
+            head_sha=st.head_sha,
+            caller_stop_event=st.stop_event,
+            timeout_sec=stage_timeout,
+        ) as (verify_stop, verify_timed_out):
+            try:
+                cmd_res = _run_verify_isolated(
+                    st.sandbox,
+                    st.worktree_path,
+                    st.verify_cmd,
+                    stop_event=verify_stop,
+                    cache_dir=st.task_cache_dir,
+                )
+            except Exception as exc:
+                verify_exc = exc
+
+        if verify_exc is not None:
+            return st.finish_attention(
+                f"Verification execution error: {verify_exc}", verify_status=SoloGateStatus.FAILED
+            )
+
+        assert cmd_res is not None
+        cancelled, timed_out = st.is_stopped(), verify_timed_out.is_set()
+        if cmd_res.succeeded and not cancelled and not timed_out:
+            # Clean untracked verify artifacts without EVER calling commit_all().
+            st.sandbox.clean_untracked_worktree_artifacts(st.worktree_path)
+            post_ok, post_reason = self._assert_branch_integrity(st)
+            if not post_ok:
+                return st.finish_attention(
+                    f"Verification mutated worktree branch or HEAD: {post_reason} "
+                    "Refusing to mark candidate ready.",
+                    verify_status=SoloGateStatus.FAILED,
+                )
+            if (
+                st.sandbox.get_head_sha(st.worktree_path) != st.head_sha
+                or st.sandbox.snapshot_worktree_state(st.worktree_path) != st.committed_snapshot
+            ):
+                return st.finish_attention(
+                    "Verification mutated tracked files or HEAD in worktree; "
+                    "refusing to mark candidate ready.",
+                    verify_status=SoloGateStatus.FAILED,
+                )
+            return st.finish(
+                status=SoloTaskStatus.SIMULATED if st.is_simulated else SoloTaskStatus.READY,
+                verify_status=SoloGateStatus.PASSED,
+                failure_reason=None,
+            )
+
+        if cancelled:
+            return st.finish_attention(
+                "Verification cancelled by stop signal.", verify_status=SoloGateStatus.FAILED
+            )
+        if timed_out or cmd_res.exit_code == 124:
+            return st.finish_attention(
+                f"Verification timed out ({stage_timeout:.1f}s): {st.verify_cmd}",
+                verify_status=SoloGateStatus.FAILED,
+            )
+
+        failure_log = _format_local_verify_failure(cmd_res)
+        verify_fp = _normalize_verify_failure_fingerprint(failure_log)
+        if verify_fp and st.last_verify_fp is not None and verify_fp == st.last_verify_fp:
+            return st.finish_attention(
+                f"Verify stagnation guard tripped: identical verification failure repeated "
+                f"across consecutive rounds (round {st.round_num}, fingerprint={verify_fp[:12]}).",
+                verify_status=SoloGateStatus.FAILED,
+            )
+        st.last_verify_fp = verify_fp or None
+
+        if st.round_num >= st.options.max_autofix_rounds:
+            return st.finish_attention(
+                f"Circuit breaker tripped: verification failed after {st.round_num} autofix "
+                f"round(s) ({st.verify_cmd}, exit={cmd_res.exit_code}).",
+                verify_status=SoloGateStatus.FAILED,
+            )
+
+        st.prior_findings_for_autofix = []
+        st.verify_failure_for_autofix = failure_log
+        st.round_num += 1
+        st.save(verify_status=SoloGateStatus.FAILED)
+        return None
 
     def run(
         self,
@@ -1036,15 +1711,16 @@ class SoloTaskRunner:
 
         repo_root = env.repo_root.resolve()
         base_branch = validate_git_branch_name(env.base_branch, field_name="base_branch")
-
         coding_runner_name, review_runner_name = self._resolve_runner_names(options, env)
-        verify_cmd, verify_cmd_source = self._resolve_verify_settings(options, env)
-        verify_config_fingerprint = compute_verify_config_fingerprint(
-            repo_root,
-            verify_cmd_source=verify_cmd_source,
-            verify_cmd=verify_cmd,
+        verify_cmd, verify_cmd_source = resolve_solo_verify(
+            verify_cmd=options.verify_cmd,
+            verify_cmd_source=options.verify_cmd_source,
+            skip_verify=options.skip_verify,
+            env=env,
         )
-
+        verify_fp = compute_verify_config_fingerprint(
+            repo_root, verify_cmd_source=verify_cmd_source, verify_cmd=verify_cmd
+        )
         explicit_consent = self._enforce_trust_gates(
             options=options,
             env=env,
@@ -1052,7 +1728,7 @@ class SoloTaskRunner:
             review_runner_name=review_runner_name,
             verify_cmd=verify_cmd,
             verify_cmd_source=verify_cmd_source,
-            verify_config_fingerprint=verify_config_fingerprint,
+            verify_config_fingerprint=verify_fp,
         )
         coding_inst, review_inst = self._instantiate_runners(
             options=options,
@@ -1061,7 +1737,6 @@ class SoloTaskRunner:
             review_runner_name=review_runner_name,
             explicit_consent=explicit_consent,
         )
-
         is_simulated = (
             isinstance(coding_inst, MockRunner)
             or isinstance(review_inst, MockRunner)
@@ -1069,16 +1744,7 @@ class SoloTaskRunner:
             or review_runner_name == RunnerKind.MOCK.value
         )
 
-        # L0 Solo default protected_paths: [".github/", ".forgecruise/"] + explicit config + CLI.
-        # Deliberately excludes L1's legacy "tests/" default so new tests (`A`) pass Step 3
-        # and are governed operation-aware in Step 4.
-        effective_protected_paths = _dedupe_validated_paths(
-            [
-                *SOLO_DEFAULT_PROTECTED_PATHS,
-                *(env.explicit_protected_paths or ()),
-                *options.protected_paths,
-            ]
-        )
+        effective_protected_paths = merge_solo_protected_paths(env, options.protected_paths)
         allowed_paths = _dedupe_validated_paths(options.allowed_paths)
         authorized_protected_paths = _dedupe_validated_paths(options.authorized_protected_paths)
 
@@ -1090,7 +1756,6 @@ class SoloTaskRunner:
             prepend_worktree_pythonpath=True,
             verify_timeout_sec=max(1, int(round(options.verify_timeout_sec))),
         )
-
         budgets: dict[str, int | float | str | bool | None] = {
             "coding_timeout_sec": options.coding_timeout_sec,
             "review_timeout_sec": options.review_timeout_sec,
@@ -1098,10 +1763,6 @@ class SoloTaskRunner:
             "total_timeout_sec": options.total_timeout_sec,
         }
 
-        # Atomically allocate task ID, create isolated worktree, acquire per-task liveness lock,
-        # and persist initial RUNNING receipt under repo_lock. Everything after task_lock is
-        # acquired stays guarded by the single try/except/finally block so neither task_lock
-        # nor RUNNING status can leak on setup errors or interrupts.
         task_lock: ProcessFileLock | None = None
         active_task_id: str | None = None
         try:
@@ -1121,8 +1782,7 @@ class SoloTaskRunner:
                     )
                 title, slug = _derive_title_and_slug(cleaned_goal, options.title, task_id)
                 branch_name = validate_git_branch_name(
-                    options.branch_name or f"solo/{task_id.lower()}",
-                    field_name="branch_name",
+                    options.branch_name or f"solo/{task_id.lower()}", field_name="branch_name"
                 )
                 candidate_lock = self.store.task_lock(task_id, mode="solo_run", skip_if_locked=True)
                 candidate_lock.acquire()
@@ -1147,7 +1807,7 @@ class SoloTaskRunner:
                         review_runner=review_runner_name,
                         verify_cmd=verify_cmd,
                         verify_cmd_source=verify_cmd_source,
-                        verify_config_fingerprint=verify_config_fingerprint,
+                        verify_config_fingerprint=verify_fp,
                         allowed_paths=allowed_paths,
                         protected_paths=effective_protected_paths,
                         authorized_protected_paths=authorized_protected_paths,
@@ -1172,7 +1832,6 @@ class SoloTaskRunner:
                 head_sha=base_sha,
             )
 
-            # In-memory SpecContract (zero FilesystemSpecStore mutations, never passed into L1).
             spec = SpecContract(
                 id=task_id,
                 title=title,
@@ -1194,7 +1853,6 @@ class SoloTaskRunner:
                 body_markdown=cleaned_goal,
                 file_path="",
             )
-
             review_policy = options.review_policy or ReviewPolicyConfig()
             review_orchestrator = (
                 ReviewOrchestrator(
@@ -1206,960 +1864,50 @@ class SoloTaskRunner:
                 if review_inst is not None
                 else None
             )
-            task_cache_dir = self.store.task_cache_dir(task_id, create=True)
-            total_deadline = (
-                start_monotonic + options.total_timeout_sec
-                if options.total_timeout_sec > 0
-                else start_monotonic
+            state = _SoloLoopState(
+                store=self.store,
+                options=options,
+                repo_root=repo_root,
+                sandbox=sandbox,
+                coding_inst=coding_inst,
+                review_orchestrator=review_orchestrator,
+                review_policy=review_policy,
+                spec=spec,
+                emitter=emitter,
+                stop_event=stop_event,
+                task_id=task_id,
+                title=title,
+                branch_name=branch_name,
+                base_sha=base_sha,
+                base_tree_oid=sandbox.get_tree_oid(worktree_path, base_sha),
+                worktree_path=worktree_path,
+                task_cache_dir=self.store.task_cache_dir(task_id, create=True),
+                verify_cmd=verify_cmd,
+                authorized_protected_paths=authorized_protected_paths,
+                is_simulated=is_simulated,
+                total_deadline=(
+                    start_monotonic + options.total_timeout_sec
+                    if options.total_timeout_sec > 0
+                    else start_monotonic
+                ),
+                record=record,
+                head_sha=base_sha,
             )
 
-            def _remaining_total_sec() -> float:
-                return total_deadline - time.monotonic()
-
-            def _finish(updated: SoloTaskRecord, *, phase: str = "done") -> SoloTaskRecord:
-                final = self.store.save_task(
-                    updated.model_copy(update={"duration_ms": emitter.elapsed_ms()})
-                )
-                emitter.emit(
-                    phase,
-                    final.failure_reason
-                    or f"Solo task {task_id} finished with {final.status.value}.",
-                    round_num=final.autofix_rounds,
-                    status=final.status,
-                    head_sha=final.head_sha,
-                )
-                return final
-
-            round_num = 0
-            head_sha = base_sha
-            base_tree_oid = sandbox.get_tree_oid(worktree_path, base_sha)
-            prev_head_sha: str | None = None
-            frozen_ledger: list[ReviewFinding] = []
-            round_blocking_counts: list[int] = []
-            round_fingerprints: list[set[str]] = []
-            round_prior_ledger_closed: list[bool] = []
-            seen_tree_oids: dict[str, int] = {}
-            last_committed_tree_oid: str | None = None
-            last_verify_fp: str | None = None
-            coding_session_ref: str | None = None
-            prior_findings_for_autofix: list[ReviewFinding] = []
-            verify_failure_for_autofix = ""
-            review_rounds = 0
-            completed_autofix_rounds = 0
-
             while True:
-                if stop_event is not None and stop_event.is_set():
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": "Cancelled by stop signal.",
-                            }
-                        )
-                    )
-
-                rem_before_coding = _remaining_total_sec()
-                if rem_before_coding <= 0:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": (
-                                    f"Total wall-clock budget exhausted "
-                                    f"({options.total_timeout_sec}s)."
-                                ),
-                            }
-                        )
-                    )
-
-                # -----------------------------------------------------------
-                # Step 1: Coding (round 0) or Auto-Fix (round >= 1)
-                # Infra / CLI / missing-dep / auth errors fail immediately to
-                # NEEDS_ATTENTION WITHOUT consuming max_autofix_rounds.
-                # -----------------------------------------------------------
-                is_autofix = round_num >= 1
-                phase_name = "autofix" if is_autofix else "coding"
-                before_autofix_snapshot: str | None = None
-                if is_autofix:
-                    sandbox.clean_untracked_worktree_artifacts(worktree_path)
-                    before_autofix_snapshot = sandbox.snapshot_worktree_state(worktree_path)
-
-                emitter.emit(
-                    phase_name,
-                    (
-                        f"Starting Auto-Fix round {round_num}/{options.max_autofix_rounds}."
-                        if is_autofix
-                        else f"Starting initial coding for {task_id}."
-                    ),
-                    round_num=round_num,
-                    status=SoloTaskStatus.RUNNING,
-                    head_sha=head_sha,
-                )
-
-                coding_stage_timeout = min(options.coding_timeout_sec, rem_before_coding)
-                coding_request = CodingRequest(
-                    run_id=task_id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    round_num=round_num,
-                    is_autofix=is_autofix,
-                    prior_findings=list(prior_findings_for_autofix),
-                    verify_failure_output=verify_failure_for_autofix,
-                    session_ref=coding_session_ref,
-                    timeout_sec=_clamp_request_timeout(coding_stage_timeout),
-                    model=spec.coding_model,
-                    effort=spec.coding_effort,
-                )
-
-                coding_res: CodingResult | None = None
-                coding_exc: Exception | None = None
-                with emitter.stage_guard(
-                    phase=phase_name,
-                    round_num=round_num,
-                    head_sha=head_sha,
-                    caller_stop_event=stop_event,
-                    timeout_sec=coding_stage_timeout,
-                ) as (stage_stop, stage_timed_out):
-                    try:
-                        coding_res = call_with_optional_stop_event(
-                            coding_inst.run_coding,
-                            coding_request,
-                            [],
-                            stop_event=stage_stop,
-                        )
-                    except Exception as exc:
-                        coding_exc = exc
-
-                cancelled_now = bool(stop_event is not None and stop_event.is_set())
-                timed_out_now = stage_timed_out.is_set()
-                if coding_exc is not None or cancelled_now or timed_out_now:
-                    if coding_exc is not None:
-                        reason = _classify_coding_error(
-                            coding_exc, timed_out=timed_out_now, cancelled=cancelled_now
-                        )
-                    elif cancelled_now:
-                        reason = f"Cancelled by stop signal during {phase_name}."
-                    else:
-                        reason = (
-                            f"{'Auto-Fix' if is_autofix else 'Coding'} stage exceeded "
-                            f"wall-clock budget ({coding_stage_timeout:.1f}s)."
-                        )
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": reason,
-                            }
-                        )
-                    )
-
-                assert coding_res is not None
-                if coding_res.session_ref:
-                    coding_session_ref = coding_res.session_ref
-                if is_autofix:
-                    completed_autofix_rounds = round_num
-
-                pre_commit_ok, pre_commit_reason = _check_candidate_commit_integrity(
-                    sandbox,
-                    worktree_path,
-                    branch_name=branch_name,
-                    base_sha=base_sha,
-                )
-                if not pre_commit_ok:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": (
-                                    f"Refusing to commit candidate snapshot: {pre_commit_reason}"
-                                ),
-                            }
-                        )
-                    )
-
-                if (
-                    is_autofix
-                    and before_autofix_snapshot is not None
-                    and sandbox.snapshot_worktree_state(worktree_path) == before_autofix_snapshot
-                ):
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": (
-                                    f"Stagnation guard tripped: Auto-Fix round {round_num} "
-                                    "made zero worktree changes."
-                                ),
-                            }
-                        )
-                    )
-
-                # -----------------------------------------------------------
-                # Step 2: Commit (produce frozen head_sha before all gates)
-                # -----------------------------------------------------------
-                emitter.emit(
-                    "commit",
-                    f"Committing frozen candidate snapshot (round {round_num}).",
-                    round_num=round_num,
-                    status=SoloTaskStatus.RUNNING,
-                    head_sha=head_sha,
-                )
-                commit_msg = (
-                    f"solo: {title} ({task_id})"
-                    if round_num == 0
-                    else f"fix: address solo feedback ({task_id} round {round_num})"
-                )
-                new_head_sha = sandbox.commit_all(worktree_path, commit_msg)
-                post_commit_ok, post_commit_reason = _check_candidate_commit_integrity(
-                    sandbox,
-                    worktree_path,
-                    branch_name=branch_name,
-                    base_sha=base_sha,
-                    expected_head_sha=new_head_sha,
-                )
-                if not post_commit_ok:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "head_sha": head_sha,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": (
-                                    f"Candidate commit integrity check failed: {post_commit_reason}"
-                                ),
-                            }
-                        )
-                    )
-                current_tree_oid = sandbox.get_tree_oid(worktree_path, "HEAD")
-
-                if round_num == 0 and (
-                    new_head_sha == base_sha or current_tree_oid == base_tree_oid
-                ):
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NO_CHANGES,
-                                "no_changes": True,
-                                "head_sha": base_sha,
-                                "path_guard_status": SoloGateStatus.SKIPPED,
-                                "existing_test_guard_status": SoloGateStatus.SKIPPED,
-                                "review_status": SoloGateStatus.SKIPPED,
-                                "verify_status": SoloGateStatus.SKIPPED,
-                                "changed_files": [],
-                                "added_test_files": [],
-                                "touched_existing_test_files": [],
-                                "verification_control_files": [],
-                                "remaining_findings": [],
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": None,
-                            }
-                        )
-                    )
-
-                if is_autofix:
-                    if current_tree_oid == base_tree_oid:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "head_sha": new_head_sha,
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "failure_reason": (
-                                        f"Stagnation guard tripped: Auto-Fix round {round_num} "
-                                        f"reverted all changes back to base tree "
-                                        f"{base_tree_oid[:12]}."
-                                    ),
-                                }
-                            )
-                        )
-                    if (
-                        last_committed_tree_oid is not None
-                        and current_tree_oid == last_committed_tree_oid
-                    ):
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "head_sha": new_head_sha,
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "failure_reason": (
-                                        f"Stagnation guard tripped: Auto-Fix round {round_num} "
-                                        f"produced an empty or tree-equivalent commit "
-                                        f"(tree OID {current_tree_oid[:12]} unchanged)."
-                                    ),
-                                }
-                            )
-                        )
-                    if current_tree_oid in seen_tree_oids:
-                        prior_round = seen_tree_oids[current_tree_oid]
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "head_sha": new_head_sha,
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "failure_reason": (
-                                        f"Stagnation guard tripped: Auto-Fix round {round_num} "
-                                        f"reverted worktree to prior tree OID "
-                                        f"{current_tree_oid[:12]} from round {prior_round} "
-                                        "(A -> B -> A oscillation)."
-                                    ),
-                                }
-                            )
-                        )
-                seen_tree_oids[current_tree_oid] = round_num
-                last_committed_tree_oid = current_tree_oid
-                head_sha = new_head_sha
-                committed_snapshot = sandbox.snapshot_worktree_state(worktree_path)
-
-                record = self.store.save_task(
-                    record.model_copy(
-                        update={
-                            "head_sha": head_sha,
-                            "path_guard_status": SoloGateStatus.PENDING,
-                            "existing_test_guard_status": SoloGateStatus.PENDING,
-                            "review_status": SoloGateStatus.PENDING,
-                            "verify_status": SoloGateStatus.PENDING,
-                            "autofix_rounds": completed_autofix_rounds,
-                            "review_rounds": review_rounds,
-                            "duration_ms": emitter.elapsed_ms(),
-                        }
-                    )
-                )
-
-                # -----------------------------------------------------------
-                # Step 3: PathGuard (--allow vs --authorize-protected separate)
-                # -----------------------------------------------------------
-                emitter.emit(
-                    "path_guard",
-                    f"Checking path boundaries on {head_sha[:12]}.",
-                    round_num=round_num,
-                    status=SoloTaskStatus.RUNNING,
-                    head_sha=head_sha,
-                )
-                boundary = sandbox.check_path_boundaries(worktree_path, base_sha, spec)
-                changed_files = list(boundary.changed_files)
-                if not boundary.passed:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.BOUNDARY_BLOCKED,
-                                "head_sha": head_sha,
-                                "path_guard_status": SoloGateStatus.BLOCKED,
-                                "existing_test_guard_status": SoloGateStatus.PENDING,
-                                "review_status": SoloGateStatus.PENDING,
-                                "verify_status": SoloGateStatus.PENDING,
-                                "changed_files": changed_files,
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": boundary.reason or "Path boundary violation.",
-                            }
-                        )
-                    )
-
-                # -----------------------------------------------------------
-                # Step 4: Existing-Test & Verification-Control Tamper Guard
-                # -----------------------------------------------------------
-                emitter.emit(
-                    "test_guard",
-                    f"Inspecting test and verification control changes on {head_sha[:12]}.",
-                    round_num=round_num,
-                    status=SoloTaskStatus.RUNNING,
-                    head_sha=head_sha,
-                )
-                name_status = sandbox.get_diff_name_status(worktree_path, base_sha, head_sha)
-                if not changed_files:
-                    changed_files = sorted({path for _status, path in name_status})
-                tamper_eval = evaluate_test_tamper_guard(
-                    name_status,
-                    authorized_protected_paths=authorized_protected_paths,
-                    authorize_all=options.authorize_test_tamper,
-                )
-                if not tamper_eval.passed:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.TEST_TAMPER_BLOCKED,
-                                "head_sha": head_sha,
-                                "path_guard_status": SoloGateStatus.PASSED,
-                                "existing_test_guard_status": SoloGateStatus.BLOCKED,
-                                "review_status": SoloGateStatus.PENDING,
-                                "verify_status": SoloGateStatus.PENDING,
-                                "changed_files": changed_files,
-                                "added_test_files": tamper_eval.added_test_files,
-                                "touched_existing_test_files": (
-                                    tamper_eval.touched_existing_test_files
-                                ),
-                                "verification_control_files": (
-                                    tamper_eval.verification_control_files
-                                ),
-                                "review_rounds": review_rounds,
-                                "autofix_rounds": completed_autofix_rounds,
-                                "failure_reason": tamper_eval.reason,
-                            }
-                        )
-                    )
-
-                record = self.store.save_task(
-                    record.model_copy(
-                        update={
-                            "head_sha": head_sha,
-                            "path_guard_status": SoloGateStatus.PASSED,
-                            "existing_test_guard_status": SoloGateStatus.PASSED,
-                            "changed_files": changed_files,
-                            "added_test_files": tamper_eval.added_test_files,
-                            "touched_existing_test_files": tamper_eval.touched_existing_test_files,
-                            "verification_control_files": tamper_eval.verification_control_files,
-                            "duration_ms": emitter.elapsed_ms(),
-                        }
-                    )
-                )
-
-                # Scrub untracked and gitignored files AFTER Step 3/4 guards so Step 5 Review
-                # and Step 6 Verify execute strictly against the frozen committed `head_sha` tree.
-                sandbox.clean_untracked_worktree_artifacts(worktree_path)
-
-                # -----------------------------------------------------------
-                # Step 5: Independent Review (frozen head_sha, 0 Lessons)
-                # -----------------------------------------------------------
-                if review_orchestrator is None:
-                    review_gate = SoloGateStatus.SKIPPED
-                    remaining_findings: list[ReviewFinding] = []
-                else:
-                    if stop_event is not None and stop_event.is_set():
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "failure_reason": "Cancelled by stop signal before review.",
-                                }
-                            )
-                        )
-                    rem_before_review = _remaining_total_sec()
-                    if rem_before_review <= 0:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "failure_reason": (
-                                        f"Total wall-clock budget exhausted before review "
-                                        f"({options.total_timeout_sec}s)."
-                                    ),
-                                }
-                            )
-                        )
-
-                    emitter.emit(
-                        "review",
-                        f"Running 0-Lessons independent review on {head_sha[:12]} "
-                        f"(round {round_num}).",
-                        round_num=round_num,
-                        status=SoloTaskStatus.RUNNING,
-                        head_sha=head_sha,
-                    )
-                    diff_text, diff_files = sandbox.get_diff_between(
-                        worktree_path, base_sha, head_sha
-                    )
-                    review_stage_timeout = min(options.review_timeout_sec, rem_before_review)
-                    review_spec = spec.model_copy(
-                        update={"review_timeout_sec": _clamp_request_timeout(review_stage_timeout)}
-                    )
-
-                    rev_res: ReviewResult | None = None
-                    rev_exc: Exception | None = None
-                    with emitter.stage_guard(
-                        phase="review",
-                        round_num=round_num,
-                        head_sha=head_sha,
-                        caller_stop_event=stop_event,
-                        timeout_sec=review_stage_timeout,
-                    ) as (review_stop, review_timed_out):
-                        try:
-                            rev_res = review_orchestrator.execute_review(
-                                run_id=task_id,
-                                spec=review_spec,
-                                worktree_path=worktree_path,
-                                base_sha=base_sha,
-                                head_sha=head_sha,
-                                round_num=round_num,
-                                diff_text=diff_text,
-                                changed_files=changed_files or diff_files,
-                                stage="solo",
-                                prev_head_sha=prev_head_sha,
-                                prior_findings=frozen_ledger,
-                                stop_event=review_stop,
-                            )
-                        except Exception as exc:
-                            rev_exc = exc
-
-                    review_rounds += 1
-                    rev_cancelled = bool(stop_event is not None and stop_event.is_set())
-                    rev_timed_out = review_timed_out.is_set()
-                    if rev_exc is not None or rev_cancelled or rev_timed_out:
-                        if isinstance(rev_exc, ReadOnlyReviewViolationError):
-                            reason = f"Read-only review violation: {rev_exc}"
-                        elif rev_exc is not None:
-                            reason = f"Independent review failed: {rev_exc}"
-                        elif rev_cancelled:
-                            reason = "Independent review cancelled by stop signal."
-                        else:
-                            reason = (
-                                f"Independent review exceeded wall-clock budget "
-                                f"({review_stage_timeout:.1f}s)."
-                            )
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "review_status": SoloGateStatus.FAILED,
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "failure_reason": reason,
-                                }
-                            )
-                        )
-
-                    assert rev_res is not None
-                    if rev_res.completion_status != ReviewCompletionStatus.COMPLETE:
-                        diag = (
-                            rev_res.incomplete_reason
-                            or rev_res.summary
-                            or (
-                                f"Independent review returned non-complete status "
-                                f"'{rev_res.completion_status.value}'."
-                            )
-                        )
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "review_status": SoloGateStatus.FAILED,
-                                    "remaining_findings": list(rev_res.findings),
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "failure_reason": diag,
-                                }
-                            )
-                        )
-
-                    blocking = build_issue_ledger(rev_res.findings)
-                    prior_ledger_ids = {f.id for f in frozen_ledger} | {
-                        f.origin_finding_id for f in frozen_ledger if f.origin_finding_id
-                    }
-                    prior_ledger_fps = {normalize_finding_fingerprint(f) for f in frozen_ledger}
-                    still_open_from_ledger = any(
-                        (f.origin_finding_id in prior_ledger_ids)
-                        or (normalize_finding_fingerprint(f) in prior_ledger_fps)
-                        for f in blocking
-                    )
-                    prior_ledger_closed = bool(
-                        round_num >= 1
-                        and frozen_ledger
-                        and rev_res.ledger_resolutions
-                        and not still_open_from_ledger
-                    )
-
-                    prev_head_sha = head_sha
-                    frozen_ledger = blocking
-                    round_blocking_counts.append(len(blocking))
-                    round_fingerprints.append({normalize_finding_fingerprint(f) for f in blocking})
-                    round_prior_ledger_closed.append(prior_ledger_closed)
-
-                    if blocking:
-                        if review_policy.enforce_monotonic_convergence:
-                            prog_ok, prog_reason = evaluate_convergence_progress(
-                                round_blocking_counts,
-                                round_fingerprints,
-                                max_stagnant_rounds=review_policy.max_stagnant_rounds,
-                                round_prior_ledger_closed=round_prior_ledger_closed,
-                            )
-                            if not prog_ok:
-                                return _finish(
-                                    record.model_copy(
-                                        update={
-                                            "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                            "review_status": SoloGateStatus.FAILED,
-                                            "remaining_findings": blocking,
-                                            "review_rounds": review_rounds,
-                                            "autofix_rounds": completed_autofix_rounds,
-                                            "failure_reason": prog_reason,
-                                        }
-                                    )
-                                )
-
-                        if round_num >= options.max_autofix_rounds:
-                            titles = ", ".join(f.title for f in blocking[:3])
-                            return _finish(
-                                record.model_copy(
-                                    update={
-                                        "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                        "review_status": SoloGateStatus.FAILED,
-                                        "remaining_findings": blocking,
-                                        "review_rounds": review_rounds,
-                                        "autofix_rounds": completed_autofix_rounds,
-                                        "failure_reason": (
-                                            f"Circuit breaker tripped after {round_num} autofix "
-                                            f"round(s); unresolved review findings: {titles}"
-                                        ),
-                                    }
-                                )
-                            )
-
-                        if stop_event is not None and stop_event.is_set():
-                            return _finish(
-                                record.model_copy(
-                                    update={
-                                        "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                        "review_status": SoloGateStatus.FAILED,
-                                        "remaining_findings": blocking,
-                                        "review_rounds": review_rounds,
-                                        "autofix_rounds": completed_autofix_rounds,
-                                        "failure_reason": (
-                                            "Cancelled by stop signal before starting Auto-Fix."
-                                        ),
-                                    }
-                                )
-                            )
-
-                        prior_findings_for_autofix = blocking
-                        verify_failure_for_autofix = ""
-                        round_num += 1
-                        record = self.store.save_task(
-                            record.model_copy(
-                                update={
-                                    "review_status": SoloGateStatus.FAILED,
-                                    "remaining_findings": blocking,
-                                    "review_rounds": review_rounds,
-                                    "autofix_rounds": completed_autofix_rounds,
-                                    "duration_ms": emitter.elapsed_ms(),
-                                }
-                            )
-                        )
-                        continue
-
-                    review_gate = SoloGateStatus.PASSED
-                    remaining_findings = []
-
-                record = self.store.save_task(
-                    record.model_copy(
-                        update={
-                            "review_status": review_gate,
-                            "remaining_findings": remaining_findings,
-                            "review_rounds": review_rounds,
-                            "autofix_rounds": completed_autofix_rounds,
-                            "duration_ms": emitter.elapsed_ms(),
-                        }
-                    )
-                )
-
-                # -----------------------------------------------------------
-                # Step 6: Verify (frozen head_sha, isolated cache, NEVER commit!)
-                # -----------------------------------------------------------
-                if verify_cmd is None:
-                    ready_ok, ready_reason = _check_candidate_commit_integrity(
-                        sandbox,
-                        worktree_path,
-                        branch_name=branch_name,
-                        base_sha=base_sha,
-                        expected_head_sha=head_sha,
-                    )
-                    if not ready_ok:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "verify_status": SoloGateStatus.SKIPPED,
-                                    "failure_reason": (
-                                        "Worktree branch integrity check failed before completion: "
-                                        f"{ready_reason}"
-                                    ),
-                                }
-                            )
-                        )
-                    terminal_status = (
-                        SoloTaskStatus.SIMULATED
-                        if is_simulated
-                        else SoloTaskStatus.READY_UNVERIFIED
-                    )
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": terminal_status,
-                                "verify_status": SoloGateStatus.SKIPPED,
-                                "failure_reason": None,
-                            }
-                        )
-                    )
-
-                # 6a. Worktree cleanliness & frozen HEAD precheck
-                pre_verify_ok, pre_verify_reason = _check_candidate_commit_integrity(
-                    sandbox,
-                    worktree_path,
-                    branch_name=branch_name,
-                    base_sha=base_sha,
-                    expected_head_sha=head_sha,
-                )
-                if not pre_verify_ok:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.BLOCKED,
-                                "failure_reason": (
-                                    f"Worktree cleanliness precheck failed before verify on "
-                                    f"{head_sha[:12]}: {pre_verify_reason}"
-                                ),
-                            }
-                        )
-                    )
-                actual_head = sandbox.get_head_sha(worktree_path)
-                actual_snap = sandbox.snapshot_worktree_state(worktree_path)
-                if (
-                    actual_head != head_sha
-                    or actual_snap != committed_snapshot
-                    or not _is_worktree_clean(sandbox, worktree_path)
-                ):
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.BLOCKED,
-                                "failure_reason": (
-                                    f"Worktree cleanliness precheck failed before verify on "
-                                    f"{head_sha[:12]} (actual HEAD {actual_head[:12]})."
-                                ),
-                            }
-                        )
-                    )
-
-                # 6b. Python import-origin precheck (when applicable)
-                if _is_python_verify_cmd(verify_cmd) and not options.allow_python_import_shadowing:
-                    shadow_warnings = check_python_import_shadowing(
-                        repo_root, worktree_path=worktree_path
-                    )
-                    hard_shadow = [w for w in shadow_warnings if "shadow worktree imports" in w]
-                    if hard_shadow:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "verify_status": SoloGateStatus.BLOCKED,
-                                    "failure_reason": (
-                                        "Python import-origin precheck failed: "
-                                        + "; ".join(hard_shadow)
-                                    ),
-                                }
-                            )
-                        )
-
-                if stop_event is not None and stop_event.is_set():
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "failure_reason": "Cancelled by stop signal before verification.",
-                            }
-                        )
-                    )
-
-                rem_before_verify = _remaining_total_sec()
-                if rem_before_verify <= 0:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "failure_reason": (
-                                    f"Total wall-clock budget exhausted before verification "
-                                    f"({options.total_timeout_sec}s)."
-                                ),
-                            }
-                        )
-                    )
-
-                emitter.emit(
-                    "verify",
-                    f"Executing verification on frozen {head_sha[:12]}: {verify_cmd}",
-                    round_num=round_num,
-                    status=SoloTaskStatus.RUNNING,
-                    head_sha=head_sha,
-                )
-                verify_stage_timeout = min(options.verify_timeout_sec, rem_before_verify)
-                cmd_res: CommandExecutionResult | None = None
-                verify_exc: Exception | None = None
-                with emitter.stage_guard(
-                    phase="verify",
-                    round_num=round_num,
-                    head_sha=head_sha,
-                    caller_stop_event=stop_event,
-                    timeout_sec=verify_stage_timeout,
-                ) as (verify_stop, verify_timed_out):
-                    try:
-                        cmd_res = _run_verify_isolated(
-                            sandbox,
-                            worktree_path,
-                            verify_cmd,
-                            stop_event=verify_stop,
-                            cache_dir=task_cache_dir,
-                        )
-                    except Exception as exc:
-                        verify_exc = exc
-
-                if verify_exc is not None:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.FAILED,
-                                "failure_reason": f"Verification execution error: {verify_exc}",
-                            }
-                        )
-                    )
-
-                assert cmd_res is not None
-                verify_cancelled = bool(stop_event is not None and stop_event.is_set())
-                verify_timed_out_now = verify_timed_out.is_set()
-
-                if cmd_res.succeeded and not verify_cancelled and not verify_timed_out_now:
-                    # Clean untracked verify artifacts without EVER calling commit_all().
-                    sandbox.clean_untracked_worktree_artifacts(worktree_path)
-                    post_verify_ok, post_verify_reason = _check_candidate_commit_integrity(
-                        sandbox,
-                        worktree_path,
-                        branch_name=branch_name,
-                        base_sha=base_sha,
-                        expected_head_sha=head_sha,
-                    )
-                    if not post_verify_ok:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "verify_status": SoloGateStatus.FAILED,
-                                    "failure_reason": (
-                                        "Verification mutated worktree branch or HEAD: "
-                                        f"{post_verify_reason} Refusing to mark candidate ready."
-                                    ),
-                                }
-                            )
-                        )
-                    post_head = sandbox.get_head_sha(worktree_path)
-                    post_snap = sandbox.snapshot_worktree_state(worktree_path)
-                    if post_head != head_sha or post_snap != committed_snapshot:
-                        return _finish(
-                            record.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                    "verify_status": SoloGateStatus.FAILED,
-                                    "failure_reason": (
-                                        "Verification mutated tracked files or HEAD in worktree; "
-                                        "refusing to mark candidate ready."
-                                    ),
-                                }
-                            )
-                        )
-                    terminal_status = (
-                        SoloTaskStatus.SIMULATED if is_simulated else SoloTaskStatus.READY
-                    )
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": terminal_status,
-                                "verify_status": SoloGateStatus.PASSED,
-                                "failure_reason": None,
-                            }
-                        )
-                    )
-
-                # Verification failed -> cancellation/timeout, stagnation, or bounded Auto-Fix
-                if verify_cancelled:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.FAILED,
-                                "failure_reason": "Verification cancelled by stop signal.",
-                            }
-                        )
-                    )
-                if verify_timed_out_now or cmd_res.exit_code == 124:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.FAILED,
-                                "failure_reason": (
-                                    f"Verification timed out ({verify_stage_timeout:.1f}s): "
-                                    f"{verify_cmd}"
-                                ),
-                            }
-                        )
-                    )
-
-                failure_log = _format_local_verify_failure(cmd_res)
-                verify_fp = _normalize_verify_failure_fingerprint(failure_log)
-                if verify_fp and last_verify_fp is not None and verify_fp == last_verify_fp:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.FAILED,
-                                "failure_reason": (
-                                    f"Verify stagnation guard tripped: identical verification "
-                                    f"failure repeated across consecutive rounds "
-                                    f"(round {round_num}, fingerprint={verify_fp[:12]})."
-                                ),
-                            }
-                        )
-                    )
-                last_verify_fp = verify_fp or None
-
-                if round_num >= options.max_autofix_rounds:
-                    return _finish(
-                        record.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "verify_status": SoloGateStatus.FAILED,
-                                "failure_reason": (
-                                    f"Circuit breaker tripped: verification failed after "
-                                    f"{round_num} autofix round(s) ({verify_cmd}, "
-                                    f"exit={cmd_res.exit_code})."
-                                ),
-                            }
-                        )
-                    )
-
-                prior_findings_for_autofix = []
-                verify_failure_for_autofix = failure_log
-                round_num += 1
-                record = self.store.save_task(
-                    record.model_copy(
-                        update={
-                            "verify_status": SoloGateStatus.FAILED,
-                            "duration_ms": emitter.elapsed_ms(),
-                        }
-                    )
-                )
+                if (res := self._run_coding_stage(state)) is not None:
+                    return res
+                if (res := self._commit_and_check_stagnation(state)) is not None:
+                    return res
+                if (res := self._run_guards_stage(state)) is not None:
+                    return res
+                res, continue_autofix = self._run_review_stage(state)
+                if res is not None:
+                    return res
+                if continue_autofix:
+                    continue
+                if (res := self._run_verify_stage(state)) is not None:
+                    return res
         except BaseException:
             if active_task_id is not None:
                 with contextlib.suppress(Exception):
@@ -2199,6 +1947,31 @@ class SoloLander:
             state_dir=store.state_dir,
         )
 
+    def _cleanup_task_artifacts(
+        self,
+        record: SoloTaskRecord,
+        *,
+        expected_head_sha: str,
+        allow_dirty: bool,
+        force_branch_delete: bool,
+    ) -> None:
+        wt_path = (
+            Path(record.worktree_path)
+            if record.worktree_path
+            else self.store.task_worktree_dir(record.task_id)
+        )
+        if wt_path.is_symlink() or wt_path.exists():
+            self.sandbox.safe_cleanup_worktree(
+                wt_path,
+                expected_root=self.store.worktrees_dir,
+                expected_branch=record.branch_name,
+                expected_head_sha=expected_head_sha,
+                allow_dirty=allow_dirty,
+            )
+        if _local_branch_exists(self.sandbox, record.branch_name):
+            self.sandbox.delete_local_branch(record.branch_name, force=force_branch_delete)
+        _safe_remove_task_cache(self.store, record.task_id)
+
     def diff(self, task_id: str, *, stat: bool = False) -> str:
         """Return read-only deterministic patch (or `--stat`) strictly on `base_sha..head_sha`."""
         normalized = normalize_solo_task_id(task_id)
@@ -2214,12 +1987,7 @@ class SoloLander:
             else self.store.repo_root
         )
         try:
-            return self.sandbox.get_patch_between(
-                diff_cwd,
-                task.base_sha,
-                task.head_sha,
-                stat=stat,
-            )
+            return self.sandbox.get_patch_between(diff_cwd, task.base_sha, task.head_sha, stat=stat)
         except WorkspaceError as exc:
             raise SoloLandingError(
                 f"Failed to compute diff for {normalized} "
@@ -2235,23 +2003,13 @@ class SoloLander:
                 f"ancestor of local branch {record.base_branch!r}; worktree preserved."
             )
 
-        wt_path = (
-            Path(record.worktree_path)
-            if record.worktree_path
-            else self.store.task_worktree_dir(record.task_id)
-        )
         try:
-            if wt_path.is_symlink() or wt_path.exists():
-                self.sandbox.safe_cleanup_worktree(
-                    wt_path,
-                    expected_root=self.store.worktrees_dir,
-                    expected_branch=record.branch_name,
-                    expected_head_sha=target_sha,
-                    allow_dirty=False,
-                )
-            if _local_branch_exists(self.sandbox, record.branch_name):
-                self.sandbox.delete_local_branch(record.branch_name, force=False)
-            _safe_remove_task_cache(self.store, record.task_id)
+            self._cleanup_task_artifacts(
+                record,
+                expected_head_sha=target_sha,
+                allow_dirty=False,
+                force_branch_delete=False,
+            )
         except (WorkspaceError, SoloLandingError, OSError) as exc:
             self.store.save_task(
                 record.model_copy(
@@ -2294,13 +2052,11 @@ class SoloLander:
             task = self.store.get_task(normalized)
             if task is None:
                 raise SoloLandingError(f"Solo task {normalized} not found.")
-
             if self.store.is_task_lock_held(normalized):
                 raise SoloLandingError(
                     f"Refusing to merge active task {normalized}: per-task lock is held."
                 )
 
-            # Idempotent cleanup completion for already-merged tasks with cleanup_pending=True.
             if task.status == SoloTaskStatus.MERGED and task.cleanup_pending:
                 with self.store.task_lock(
                     normalized, mode="solo_merge_cleanup", skip_if_locked=True
@@ -2316,7 +2072,6 @@ class SoloLander:
                     f"Refusing to merge simulated task {normalized}: MockRunner runs are never "
                     "mergeable."
                 )
-
             if task.status == SoloTaskStatus.READY_UNVERIFIED:
                 if not accept_unverified:
                     raise SoloLandingError(
@@ -2334,21 +2089,17 @@ class SoloLander:
                 raise SoloLandingError(
                     f"Refusing to merge task {normalized}: no committed changes to land."
                 )
-            if task.path_guard_status != SoloGateStatus.PASSED:
-                raise SoloLandingError(
-                    f"Refusing to merge task {normalized}: path guard status is "
-                    f"'{task.path_guard_status.value}'."
-                )
-            if task.existing_test_guard_status != SoloGateStatus.PASSED:
-                raise SoloLandingError(
-                    f"Refusing to merge task {normalized}: existing-test guard status is "
-                    f"'{task.existing_test_guard_status.value}'."
-                )
-            if task.review_status not in {SoloGateStatus.PASSED, SoloGateStatus.SKIPPED}:
-                raise SoloLandingError(
-                    f"Refusing to merge task {normalized}: review status is "
-                    f"'{task.review_status.value}'."
-                )
+            gate_checks: tuple[tuple[str, SoloGateStatus, set[SoloGateStatus]], ...] = (
+                ("path guard", task.path_guard_status, {SoloGateStatus.PASSED}),
+                ("existing-test guard", task.existing_test_guard_status, {SoloGateStatus.PASSED}),
+                ("review", task.review_status, {SoloGateStatus.PASSED, SoloGateStatus.SKIPPED}),
+            )
+            for label, gate_val, allowed in gate_checks:
+                if gate_val not in allowed:
+                    raise SoloLandingError(
+                        f"Refusing to merge task {normalized}: {label} status is "
+                        f"'{gate_val.value}'."
+                    )
             if task.status == SoloTaskStatus.READY and task.verify_status != SoloGateStatus.PASSED:
                 raise SoloLandingError(
                     f"Refusing to merge task {normalized}: verify status is "
@@ -2375,7 +2126,6 @@ class SoloLander:
                         f"Refusing to merge active task {normalized}: per-task lock is held."
                     )
 
-                # Phase 1: Durable MERGING intent
                 merging = self.store.save_task(
                     task.model_copy(
                         update={
@@ -2385,7 +2135,6 @@ class SoloLander:
                         }
                     )
                 )
-
                 try:
                     landed_sha = self.sandbox.execute_local_ff_merge(
                         base_branch=task.base_branch,
@@ -2409,19 +2158,13 @@ class SoloLander:
                         )
                     else:
                         self.store.save_task(
-                            task.model_copy(
-                                update={
-                                    "status": task.status,
-                                    "landing_intent": None,
-                                }
-                            )
+                            task.model_copy(update={"status": task.status, "landing_intent": None})
                         )
                     raise SoloLandingError(
                         f"Fast-forward landing failed for {normalized}: {exc} "
                         f"Worktree and branch {task.branch_name!r} remain intact."
                     ) from exc
 
-                # Phase 2: Durable MERGED with cleanup_pending=True before touching worktree/branch
                 merged = self.store.save_task(
                     merging.model_copy(
                         update={
@@ -2448,7 +2191,6 @@ class SoloLander:
                 )
             if task.status == SoloTaskStatus.DROPPED:
                 return task
-
             if self.store.is_task_lock_held(normalized):
                 raise SoloLandingError(
                     f"Refusing to drop active task {normalized}: per-task lock is held by a "
@@ -2463,7 +2205,6 @@ class SoloLander:
                         f"Refusing to drop active task {normalized}: per-task lock is held by a "
                         "live worker."
                     )
-
                 if (
                     task.status == SoloTaskStatus.MERGING
                     and task.head_sha
@@ -2474,33 +2215,19 @@ class SoloLander:
                         f"merged into {task.base_branch!r}. Run reconcile/merge cleanup instead."
                     )
 
-                wt_path = (
-                    Path(task.worktree_path)
-                    if task.worktree_path
-                    else self.store.task_worktree_dir(normalized)
-                )
-                expected_head = task.head_sha or task.base_sha
                 try:
-                    if wt_path.is_symlink() or wt_path.exists():
-                        self.sandbox.safe_cleanup_worktree(
-                            wt_path,
-                            expected_root=self.store.worktrees_dir,
-                            expected_branch=task.branch_name,
-                            expected_head_sha=expected_head,
-                            allow_dirty=force,
-                        )
-                    if _local_branch_exists(self.sandbox, task.branch_name):
-                        self.sandbox.delete_local_branch(task.branch_name, force=True)
-                    _safe_remove_task_cache(self.store, normalized)
+                    self._cleanup_task_artifacts(
+                        task,
+                        expected_head_sha=task.head_sha or task.base_sha,
+                        allow_dirty=force,
+                        force_branch_delete=True,
+                    )
                 except (WorkspaceError, SoloLandingError, OSError) as exc:
                     raise SoloLandingError(f"Refusing to drop task {normalized}: {exc}") from exc
 
                 return self.store.save_task(
                     task.model_copy(
-                        update={
-                            "status": SoloTaskStatus.DROPPED,
-                            "cleanup_pending": False,
-                        }
+                        update={"status": SoloTaskStatus.DROPPED, "cleanup_pending": False}
                     )
                 )
 
@@ -2511,6 +2238,7 @@ __all__ = [
     "DEFAULT_SOLO_TOTAL_TIMEOUT_SEC",
     "DEFAULT_SOLO_VERIFY_TIMEOUT_SEC",
     "SOLO_DEFAULT_PROTECTED_PATHS",
+    "UNTRUSTED_FREE_VERIFY_SOURCES",
     "SoloError",
     "SoloLander",
     "SoloLandingError",
@@ -2525,4 +2253,8 @@ __all__ = [
     "evaluate_test_tamper_guard",
     "is_test_file",
     "is_verification_control_file",
+    "merge_solo_protected_paths",
+    "resolve_solo_runners",
+    "resolve_solo_verify",
+    "runner_requires_consent",
 ]

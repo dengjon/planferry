@@ -83,13 +83,7 @@ _READONLY_ORCA_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
     }
 )
 _PRE_ACCEPTANCE_SEND_REJECTION_CODES: frozenset[str] = frozenset(
-    {
-        "session_not_found",
-        "session_gone",
-        "session_closed",
-        "session_refused",
-        "refused",
-    }
+    {"session_not_found", "session_gone", "session_closed", "session_refused", "refused"}
 )
 _BAD_LAUNCH_PROMPT_STATUSES: frozenset[str] = frozenset(
     {
@@ -108,11 +102,23 @@ _BAD_LAUNCH_PROMPT_STATUSES: frozenset[str] = frozenset(
 _LOCAL_HOST_SCOPES: frozenset[str] = frozenset(
     {"local", "all", "local-and-remote", "local_and_remote", "both", "every"}
 )
+_LOCAL_HOST_NAMES: frozenset[str] = frozenset({"local", "localhost"})
+_UNSUPPORTED_FLAG_PHRASES = (
+    "unknown option",
+    "unknown flag",
+    "unrecognized option",
+    "unrecognized argument",
+    "unexpected argument",
+    "invalid option",
+    "no such option",
+)
 _FC_BRANCH_SPEC_RE = re.compile(r"^fc/([A-Za-z]+-\d+)(?:[-_/]|$)")
 _ACTIVE_AGENT_STATES: frozenset[str] = frozenset(
     {"starting", "queued", "working", "running", "pending", "in_progress"}
 )
 _FAILED_AGENT_STATES: frozenset[str] = frozenset({"failed", "error"})
+_ASSISTANT_ROLES: frozenset[str] = frozenset({"assistant", "agent", "model", "reply"})
+_USER_ROLES: frozenset[str] = frozenset({"user", "human", "prompt"})
 
 
 class OrcaCLIError(RuntimeError):
@@ -148,13 +154,11 @@ def _is_linux(platform: str | None = None) -> bool:
 
 def _guard_linux_gnome_orca(resolved: str, *, platform: str | None = None) -> str:
     """Refuse invoking the Linux GNOME screen reader `/usr/bin/orca`."""
-    if _is_linux(platform):
-        normalized = Path(resolved).as_posix()
-        if normalized in _LINUX_GNOME_ORCA_PATHS:
-            raise OrcaCLIError(
-                f"Refusing to invoke Linux GNOME screen reader at {resolved}; "
-                "use `orca-ide` or set `orca.cli_bin` / `ORCA_CLI_COMMAND`."
-            )
+    if _is_linux(platform) and Path(resolved).as_posix() in _LINUX_GNOME_ORCA_PATHS:
+        raise OrcaCLIError(
+            f"Refusing to invoke Linux GNOME screen reader at {resolved}; "
+            "use `orca-ide` or set `orca.cli_bin` / `ORCA_CLI_COMMAND`."
+        )
     return resolved
 
 
@@ -169,15 +173,10 @@ def resolve_orca_cli_bin(
     source_env = os.environ if env is None else env
     lookup: WhichFn = which_fn or shutil.which
 
-    if cli_bin is not None and cli_bin.strip():
-        explicit = cli_bin.strip()
-        resolved_explicit = lookup(explicit) or explicit
-        return _guard_linux_gnome_orca(resolved_explicit, platform=platform)
-
-    env_cmd = source_env.get("ORCA_CLI_COMMAND", "").strip()
-    if env_cmd:
-        resolved_env = lookup(env_cmd) or env_cmd
-        return _guard_linux_gnome_orca(resolved_env, platform=platform)
+    for raw in (cli_bin, source_env.get("ORCA_CLI_COMMAND")):
+        if raw and raw.strip():
+            explicit = raw.strip()
+            return _guard_linux_gnome_orca(lookup(explicit) or explicit, platform=platform)
 
     if source_env.get("ORCA_DEV_REPO_ROOT", "").strip():
         return lookup("orca-dev") or "orca-dev"
@@ -192,79 +191,65 @@ def resolve_orca_cli_bin(
     return _guard_linux_gnome_orca(candidate, platform=platform)
 
 
+def _as_dict(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _first_str(*values: Any) -> str | None:
+    for val in values:
+        if isinstance(val, str) and (cleaned := val.strip()):
+            return cleaned
+    return None
+
+
 def _parse_json_object(raw_stdout: str) -> dict[str, Any] | None:
     stripped = raw_stdout.strip()
     if not stripped:
         return None
-    try:
-        parsed: Any = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    for line in reversed(stripped.splitlines()):
-        candidate = line.strip()
+    for candidate in (stripped, *(ln.strip() for ln in reversed(stripped.splitlines()))):
         if not candidate.startswith("{"):
             continue
-        try:
-            parsed = json.loads(candidate)
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed: Any = json.loads(candidate)
             if isinstance(parsed, dict):
                 return parsed
-        except json.JSONDecodeError:
-            continue
     return None
 
 
-def _extract_error_code_and_message(
-    payload: dict[str, Any] | None,
-    stdout: str,
-    stderr: str,
-    returncode: int,
-) -> tuple[str | None, str]:
-    explicit_error = payload is not None and payload.get("ok") is False
-    if returncode == 0 and not explicit_error:
-        return None, ""
+def _unwrap_result(payload: dict[str, Any]) -> dict[str, Any]:
+    return inner if isinstance(inner := payload.get("result"), dict) else payload
 
+
+def _extract_error_code_and_message(
+    payload: dict[str, Any] | None, stdout: str, stderr: str, returncode: int
+) -> tuple[str | None, str]:
+    if returncode == 0 and not (payload is not None and payload.get("ok") is False):
+        return None, ""
     code: str | None = None
     message = ""
     if payload is not None:
         err = payload.get("error")
         if isinstance(err, dict):
-            raw_code = err.get("code")
-            code = str(raw_code).strip() if raw_code else None
+            code = _first_str(str(err["code"])) if err.get("code") else None
             message = str(err.get("message") or err.get("detail") or "").strip()
         elif isinstance(err, str) and err.strip():
             message = err.strip()
-        if code is None and isinstance(payload.get("code"), str):
-            code = payload["code"].strip() or None
-        if not message and isinstance(payload.get("message"), str):
-            message = payload["message"].strip()
-
-    if not message:
-        message = stderr.strip() or stdout.strip() or f"exit {returncode}"
+        code = code or _first_str(payload.get("code"))
+        message = message or (_first_str(payload.get("message")) or "")
+    message = message or stderr.strip() or stdout.strip() or f"exit {returncode}"
     if code is None and "runtime_unavailable" in f"{stdout}\n{stderr}\n{message}".lower():
         code = "runtime_unavailable"
     return code, message
 
 
-def _unwrap_result(payload: dict[str, Any]) -> dict[str, Any]:
-    inner = payload.get("result")
-    if isinstance(inner, dict):
-        return inner
-    return payload
-
-
 def _extract_list_items(payload: dict[str, Any], *keys: str) -> list[dict[str, Any]]:
-    containers: list[Any] = [payload]
-    if "result" in payload:
-        containers.insert(0, payload["result"])
+    containers: list[Any] = [payload["result"], payload] if "result" in payload else [payload]
     for container in containers:
         if isinstance(container, list):
             return [item for item in container if isinstance(item, dict)]
         if isinstance(container, dict):
             for key in keys:
-                val = container.get(key)
-                if isinstance(val, list):
+                if isinstance(val := container.get(key), list):
                     return [item for item in val if isinstance(item, dict)]
     return []
 
@@ -274,30 +259,26 @@ def _is_readonly_orca_command(args: Sequence[str]) -> bool:
     if not args:
         return False
     first = args[0].strip().lower()
-    if (first,) in _READONLY_ORCA_COMMANDS:
-        return True
-    if len(args) >= 2:
-        second = args[1].strip().lower()
-        if (first, second) in _READONLY_ORCA_COMMANDS:
-            return True
-    return False
+    return (first,) in _READONLY_ORCA_COMMANDS or (
+        len(args) >= 2 and (first, args[1].strip().lower()) in _READONLY_ORCA_COMMANDS
+    )
 
 
 def _is_selector_not_found(exc: OrcaCLIError) -> bool:
-    code = (exc.code or "").strip().lower()
-    if code in {"selector_not_found", "worktree_not_found", "not_found"}:
-        return True
-    return "selector_not_found" in str(exc).lower()
+    return (exc.code or "").strip().lower() in {
+        "selector_not_found",
+        "worktree_not_found",
+        "not_found",
+    } or "selector_not_found" in str(exc).lower()
 
 
 def _is_unsupported_subcommand(exc: OrcaCLIError, *words: str) -> bool:
     code = (exc.code or "").strip().lower()
     msg = str(exc).lower()
-    if code in {"unknown_command", "unsupported", "not_implemented", "command_not_found"}:
-        return True
-    if "unknown command" in msg or "unrecognized subcommand" in msg:
-        return not words or all(w.lower() in msg for w in words)
-    return False
+    return code in {"unknown_command", "unsupported", "not_implemented", "command_not_found"} or (
+        ("unknown command" in msg or "unrecognized subcommand" in msg)
+        and (not words or all(w.lower() in msg for w in words))
+    )
 
 
 def _is_unsupported_flag_error(exc: OrcaCLIError, flag: str) -> bool:
@@ -305,37 +286,25 @@ def _is_unsupported_flag_error(exc: OrcaCLIError, flag: str) -> bool:
     msg = str(exc).lower()
     flag_lower = flag.lower()
     flag_name = flag_lower.lstrip("-")
-    has_flag_ref = flag_lower in msg or f"'{flag_name}'" in msg or f"`{flag_name}`" in msg
-    if code in {"unknown_option", "unknown_flag", "unsupported_flag", "invalid_option"}:
-        return has_flag_ref or flag_name in msg
-    if any(
-        phrase in msg
-        for phrase in (
-            "unknown option",
-            "unknown flag",
-            "unrecognized option",
-            "unrecognized argument",
-            "unexpected argument",
-            "invalid option",
-            "no such option",
-        )
-    ):
-        return has_flag_ref or flag_name in msg
-    return False
+    has_ref = (
+        flag_lower in msg or f"'{flag_name}'" in msg or f"`{flag_name}`" in msg or flag_name in msg
+    )
+    if not has_ref:
+        return False
+    return code in {"unknown_option", "unknown_flag", "unsupported_flag", "invalid_option"} or any(
+        phrase in msg for phrase in _UNSUPPORTED_FLAG_PHRASES
+    )
 
 
 def _is_terminal_handle(value: str) -> bool:
     cleaned = value.strip().lower()
-    return cleaned.startswith("term_") or cleaned.startswith("term:")
+    return cleaned.startswith(("term_", "term:"))
 
 
 def _guard_session_ref(session_ref: str) -> str:
     cleaned = session_ref.strip()
     if not cleaned:
-        raise OrcaCLIError(
-            "Orca session reference cannot be empty.",
-            code="invalid_session_ref",
-        )
+        raise OrcaCLIError("Orca session reference cannot be empty.", code="invalid_session_ref")
     if _is_terminal_handle(cleaned):
         raise OrcaCLIError(
             f"Refusing to pass terminal handle {cleaned!r} to an Orca chat session command; "
@@ -349,8 +318,8 @@ def _validate_model_and_effort(
     model: str | None, effort: str | None
 ) -> tuple[str | None, str | None]:
     """Enforce Orca CLI's `--effort requires --model` contract (fail closed, never drop effort)."""
-    clean_model = model.strip() if isinstance(model, str) and model.strip() else None
-    clean_effort = effort.strip() if isinstance(effort, str) and effort.strip() else None
+    clean_model = _first_str(model)
+    clean_effort = _first_str(effort)
     if clean_effort and not clean_model:
         raise RunnerExecutionError(
             "Orca CLI requires `--model` whenever `--effort` is set (`--effort requires --model`). "
@@ -363,44 +332,39 @@ def _validate_model_and_effort(
 def _normalize_branch_name(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
-    cleaned = raw.strip()
-    if cleaned.startswith("refs/heads/"):
-        return cleaned[len("refs/heads/") :]
-    return cleaned
+    return raw.strip().removeprefix("refs/heads/")
 
 
 def _extract_item_branch(item: Mapping[str, Any]) -> str:
-    candidates: list[Any] = [item.get("branch"), item.get("gitBranch")]
     git_meta = item.get("git")
-    if isinstance(git_meta, Mapping):
-        candidates.append(git_meta.get("branch"))
-    for candidate in candidates:
-        normalized = _normalize_branch_name(candidate)
-        if normalized:
+    for candidate in (
+        item.get("branch"),
+        item.get("gitBranch"),
+        git_meta.get("branch") if isinstance(git_meta, Mapping) else None,
+    ):
+        if normalized := _normalize_branch_name(candidate):
             return normalized
     return ""
 
 
 def _extract_item_repo_id(item: Mapping[str, Any], clean_id: str) -> str:
-    explicit_ids: list[str] = []
-    for key in ("repoId", "repo_id"):
-        val = item.get(key)
-        if isinstance(val, str) and val.strip():
-            explicit_ids.append(val.strip().removeprefix("id:"))
     repo_obj = item.get("repo")
-    if isinstance(repo_obj, Mapping):
-        val = repo_obj.get("id")
-        if isinstance(val, str) and val.strip():
-            explicit_ids.append(val.strip().removeprefix("id:"))
+    explicit = [
+        val.strip().removeprefix("id:")
+        for val in (
+            item.get("repoId"),
+            item.get("repo_id"),
+            repo_obj.get("id") if isinstance(repo_obj, Mapping) else None,
+        )
+        if isinstance(val, str) and val.strip()
+    ]
     id_prefix = clean_id.split("::", 1)[0].strip().removeprefix("id:") if "::" in clean_id else ""
-    if explicit_ids:
-        primary = explicit_ids[0]
-        if any(other != primary for other in explicit_ids[1:]):
-            return ""
-        if id_prefix and id_prefix != primary:
-            return ""
-        return primary
-    return id_prefix
+    if not explicit:
+        return id_prefix
+    primary = explicit[0]
+    if any(other != primary for other in explicit[1:]) or (id_prefix and id_prefix != primary):
+        return ""
+    return primary
 
 
 def _is_local_execution_host(item: Mapping[str, Any], *, targeting_local: bool) -> bool:
@@ -408,58 +372,94 @@ def _is_local_execution_host(item: Mapping[str, Any], *, targeting_local: bool) 
         return True
     if item.get("isRemote") is True or item.get("remote") is True:
         return False
-
-    candidates: list[Any] = []
-    for key in ("hostId", "host_id"):
-        if item.get(key) is not None:
-            candidates.append(item.get(key))
     host_field = item.get("host")
-    if isinstance(host_field, Mapping):
-        nested_host = host_field.get("id") or host_field.get("kind")
-        if nested_host is not None:
-            candidates.append(nested_host)
-    elif host_field is not None:
-        candidates.append(host_field)
     identity = item.get("identity")
-    if isinstance(identity, Mapping):
-        exec_host = identity.get("executionHostId") or identity.get("hostId")
-        if exec_host is not None:
-            candidates.append(exec_host)
-
-    if not candidates:
-        return True
-    for raw_host in candidates:
-        if not isinstance(raw_host, str):
-            return False
-        cleaned = raw_host.strip().lower()
-        if cleaned and cleaned not in {"local", "localhost"}:
-            return False
-    return True
+    candidates = [
+        val
+        for val in (
+            item.get("hostId"),
+            item.get("host_id"),
+            (host_field.get("id") or host_field.get("kind"))
+            if isinstance(host_field, Mapping)
+            else host_field,
+            (identity.get("executionHostId") or identity.get("hostId"))
+            if isinstance(identity, Mapping)
+            else None,
+        )
+        if val is not None
+    ]
+    return all(
+        isinstance(raw, str) and (not raw.strip() or raw.strip().lower() in _LOCAL_HOST_NAMES)
+        for raw in candidates
+    )
 
 
 def _is_main_worktree_item(item: Mapping[str, Any]) -> bool:
-    if item.get("isMainWorktree") is True:
-        return True
     git_meta = item.get("git")
-    return isinstance(git_meta, Mapping) and git_meta.get("isMainWorktree") is True
+    return item.get("isMainWorktree") is True or (
+        isinstance(git_meta, Mapping) and git_meta.get("isMainWorktree") is True
+    )
+
+
+def _check_host_scope(host_scope: Any, *, targeting_local: bool) -> str | None:
+    if isinstance(host_scope, str):
+        norm = host_scope.strip().lower()
+        if targeting_local and norm and norm not in _LOCAL_HOST_SCOPES:
+            return f"Orca `worktree list` hostScope={host_scope!r} omits local execution host"
+        return None
+    if not isinstance(host_scope, Mapping):
+        return None
+    if host_scope.get("complete") is False or host_scope.get("truncated") is True:
+        return f"Orca `worktree list` hostScope is incomplete: {dict(host_scope)!r}"
+    if not targeting_local:
+        return None
+    for key in ("local", "includesLocal", "includeLocal", "localIncluded"):
+        if host_scope.get(key) is False:
+            return f"Orca `worktree list` hostScope omits local host ({key}=false)"
+    mode = host_scope.get("mode") or host_scope.get("scope")
+    if isinstance(mode, str) and mode.strip() and mode.strip().lower() not in _LOCAL_HOST_SCOPES:
+        return f"Orca `worktree list` hostScope mode={mode!r} omits local execution host"
+    for key in ("omitted", "omittedHosts", "omittedHostIds", "excludedHosts", "missingHosts"):
+        omitted = host_scope.get(key)
+        if isinstance(omitted, list) and any(
+            isinstance(h, str) and h.strip().lower() in _LOCAL_HOST_NAMES for h in omitted
+        ):
+            return f"Orca `worktree list` hostScope omits local host ({key}={omitted!r})"
+    omitted_sel = host_scope.get("omittedHostSelectors")
+    if isinstance(omitted_sel, list) and any(
+        isinstance(e, Mapping)
+        and isinstance(e.get("hostId"), str)
+        and e["hostId"].strip().lower() in _LOCAL_HOST_NAMES
+        for e in omitted_sel
+    ):
+        return (
+            "Orca `worktree list` hostScope omits local host "
+            f"(omittedHostSelectors={omitted_sel!r})"
+        )
+    for key in ("included", "includedHosts", "hosts", "hostIds"):
+        included = host_scope.get(key)
+        if isinstance(included, list) and included:
+            inc_norm = {h.strip().lower() for h in included if isinstance(h, str) and h.strip()}
+            if inc_norm and not (inc_norm & (_LOCAL_HOST_NAMES | {"all"})):
+                return (
+                    f"Orca `worktree list` hostScope {key}={included!r} omits local execution host"
+                )
+    return None
 
 
 def _check_worktree_list_coverage(
-    payload: dict[str, Any],
-    items: list[dict[str, Any]],
-    *,
-    targeting_local: bool,
+    payload: dict[str, Any], items: list[dict[str, Any]], *, targeting_local: bool
 ) -> str | None:
     """Return a failure reason if `worktree list` coverage is truncated or omits target host."""
     result = _unwrap_result(payload)
     containers: list[Mapping[str, Any]] = [result]
     if payload is not result:
         containers.append(payload)
-    for key in ("meta", "page", "pagination", "coverage"):
-        sub = result.get(key)
-        if isinstance(sub, Mapping):
-            containers.append(sub)
-
+    containers.extend(
+        sub
+        for key in ("meta", "page", "pagination", "coverage")
+        if isinstance(sub := result.get(key), Mapping)
+    )
     for container in containers:
         for trunc_key in ("truncated", "limited", "hasMore", "has_more"):
             if container.get(trunc_key) is True:
@@ -472,73 +472,12 @@ def _check_worktree_list_coverage(
                 f"Orca `worktree list` coverage is incomplete "
                 f"(returned {len(items)} of {total} worktrees)"
             )
-
     for container in containers:
-        host_scope = container.get("hostScope")
-        if host_scope is None:
-            host_scope = container.get("host_scope")
-        if host_scope is None:
-            continue
-        if isinstance(host_scope, str):
-            norm = host_scope.strip().lower()
-            if targeting_local and norm and norm not in _LOCAL_HOST_SCOPES:
-                return f"Orca `worktree list` hostScope={host_scope!r} omits local execution host"
-        elif isinstance(host_scope, Mapping):
-            if host_scope.get("complete") is False or host_scope.get("truncated") is True:
-                return f"Orca `worktree list` hostScope is incomplete: {dict(host_scope)!r}"
-            if targeting_local:
-                for local_key in ("local", "includesLocal", "includeLocal", "localIncluded"):
-                    if host_scope.get(local_key) is False:
-                        return (
-                            f"Orca `worktree list` hostScope omits local host ({local_key}=false)"
-                        )
-                mode = host_scope.get("mode") or host_scope.get("scope")
-                if (
-                    isinstance(mode, str)
-                    and mode.strip()
-                    and mode.strip().lower() not in _LOCAL_HOST_SCOPES
-                ):
-                    return (
-                        f"Orca `worktree list` hostScope mode={mode!r} omits local execution host"
-                    )
-                for omitted_key in (
-                    "omitted",
-                    "omittedHosts",
-                    "omittedHostIds",
-                    "excludedHosts",
-                    "missingHosts",
-                ):
-                    omitted = host_scope.get(omitted_key)
-                    if isinstance(omitted, list) and any(
-                        isinstance(h, str) and h.strip().lower() in {"local", "localhost"}
-                        for h in omitted
-                    ):
-                        return (
-                            f"Orca `worktree list` hostScope omits local host "
-                            f"({omitted_key}={omitted!r})"
-                        )
-                omitted_selectors = host_scope.get("omittedHostSelectors")
-                if isinstance(omitted_selectors, list) and any(
-                    isinstance(entry, Mapping)
-                    and isinstance(entry.get("hostId"), str)
-                    and entry["hostId"].strip().lower() in {"local", "localhost"}
-                    for entry in omitted_selectors
-                ):
-                    return (
-                        "Orca `worktree list` hostScope omits local host "
-                        f"(omittedHostSelectors={omitted_selectors!r})"
-                    )
-                for inc_key in ("included", "includedHosts", "hosts", "hostIds"):
-                    included = host_scope.get(inc_key)
-                    if isinstance(included, list) and included:
-                        inc_norm = {
-                            h.strip().lower() for h in included if isinstance(h, str) and h.strip()
-                        }
-                        if inc_norm and not (inc_norm & {"local", "localhost", "all"}):
-                            return (
-                                f"Orca `worktree list` hostScope {inc_key}={included!r} "
-                                "omits local execution host"
-                            )
+        hs = container.get("hostScope")
+        if hs is None:
+            hs = container.get("host_scope")
+        if hs is not None and (err := _check_host_scope(hs, targeting_local=targeting_local)):
+            return err
     return None
 
 
@@ -546,218 +485,164 @@ def _expected_spec_tokens(spec_id: str | None, branch_name: str | None) -> set[s
     tokens: set[str] = set()
     if spec_id and spec_id.strip():
         tokens.add(spec_id.strip().upper())
-    if branch_name:
-        norm_branch = _normalize_branch_name(branch_name)
-        match = _FC_BRANCH_SPEC_RE.match(norm_branch)
-        if match:
-            tokens.add(match.group(1).upper())
+    if branch_name and (match := _FC_BRANCH_SPEC_RE.match(_normalize_branch_name(branch_name))):
+        tokens.add(match.group(1).upper())
     return tokens
 
 
 def _label_matches_spec_tokens(label: str, tokens: set[str]) -> bool:
     cleaned = label.strip().upper()
-    if not cleaned or not tokens:
-        return False
-    return any(
-        cleaned == tok or cleaned.startswith(f"{tok}-") or cleaned.startswith(f"{tok}_")
-        for tok in tokens
+    return bool(cleaned and tokens) and any(
+        cleaned == tok or cleaned.startswith((f"{tok}-", f"{tok}_")) for tok in tokens
     )
 
 
 def _extract_worktree_item(payload: dict[str, Any]) -> dict[str, Any]:
     result = _unwrap_result(payload)
-    raw_wt = result.get("worktree")
-    return raw_wt if isinstance(raw_wt, dict) else result
+    return _as_dict(result.get("worktree")) or result
 
 
 def _extract_worktree_ref_and_path(payload: dict[str, Any]) -> tuple[str, Path]:
     result = _unwrap_result(payload)
     wt = _extract_worktree_item(payload)
-
     raw_id = str(wt.get("id") or result.get("id") or "").strip()
     raw_path = str(wt.get("path") or wt.get("worktreePath") or result.get("path") or "").strip()
     if not raw_path and "::" in raw_id:
         raw_path = raw_id.split("::", 1)[1].strip()
-    if not raw_id and raw_path:
-        repo_id = str(wt.get("repoId") or result.get("repoId") or "").strip()
-        if repo_id:
-            raw_id = f"{repo_id}::{raw_path}"
+    if (
+        not raw_id
+        and raw_path
+        and (repo_id := str(wt.get("repoId") or result.get("repoId") or "").strip())
+    ):
+        raw_id = f"{repo_id}::{raw_path}"
     if not raw_id or not raw_path:
         raise WorkspaceError(
             f"Orca `worktree create` returned incomplete worktree metadata: {payload!r}"
         )
-    if raw_id.startswith("id:"):
-        raw_id = raw_id[3:]
-    return raw_id, Path(raw_path)
+    return raw_id.removeprefix("id:"), Path(raw_path)
 
 
 def _extract_launch_outcome_kind(payload: dict[str, Any]) -> str | None:
-    result = _unwrap_result(payload)
-    launch = result.get("launch") if isinstance(result.get("launch"), dict) else None
-    outcome = (
-        launch.get("outcome")
-        if isinstance(launch, dict) and isinstance(launch.get("outcome"), dict)
-        else None
-    )
-    if isinstance(outcome, dict):
-        kind = outcome.get("kind")
-        if isinstance(kind, str) and kind.strip():
-            return kind.strip().lower()
-    return None
+    launch = _as_dict(_unwrap_result(payload).get("launch"))
+    outcome = _as_dict(launch.get("outcome")) if launch else None
+    kind = _first_str(outcome.get("kind")) if outcome else None
+    return kind.lower() if kind else None
 
 
 def _validate_launch_prompt(payload: dict[str, Any]) -> None:
     """Fail closed if `agent launch` reported a prompt delivery error or refusal."""
     result = _unwrap_result(payload)
-    launch = result.get("launch") if isinstance(result.get("launch"), dict) else None
-    if isinstance(launch, dict) and (launch.get("ok") is False or launch.get("error")):
+    launch = _as_dict(result.get("launch"))
+    if launch and (launch.get("ok") is False or launch.get("error")):
         raise RunnerExecutionError(
             f"Orca `agent launch` reported launch error: {launch.get('error') or launch!r}"
         )
-    prompt_candidates: list[dict[str, Any]] = []
-    if isinstance(launch, dict) and isinstance(launch.get("prompt"), dict):
-        prompt_candidates.append(launch["prompt"])
-    if isinstance(result.get("prompt"), dict):
-        prompt_candidates.append(result["prompt"])
-    for prompt_info in prompt_candidates:
-        if prompt_info.get("ok") is False:
+    for info in (
+        p
+        for p in (launch.get("prompt") if launch else None, result.get("prompt"))
+        if isinstance(p, dict)
+    ):
+        if info.get("ok") is False:
             detail = (
-                prompt_info.get("error")
-                or prompt_info.get("message")
-                or prompt_info.get("reason")
-                or prompt_info.get("status")
-                or prompt_info
+                info.get("error")
+                or info.get("message")
+                or info.get("reason")
+                or info.get("status")
+                or info
             )
             raise RunnerExecutionError(f"Orca `agent launch` prompt delivery failed: {detail}")
-        if prompt_info.get("delivered") is False or prompt_info.get("sent") is False:
+        if info.get("delivered") is False or info.get("sent") is False:
             raise RunnerExecutionError(
-                f"Orca `agent launch` initial prompt was not delivered: {prompt_info!r}"
+                f"Orca `agent launch` initial prompt was not delivered: {info!r}"
             )
-        err = prompt_info.get("error")
-        if err:
+        if err := info.get("error"):
             raise RunnerExecutionError(f"Orca `agent launch` prompt error: {err}")
-        for status_key in ("status", "outcome"):
-            raw_status = prompt_info.get(status_key)
-            if (
-                isinstance(raw_status, str)
-                and raw_status.strip().lower() in _BAD_LAUNCH_PROMPT_STATUSES
-            ):
-                detail = (
-                    prompt_info.get("detail")
-                    or prompt_info.get("reason")
-                    or prompt_info.get("message")
-                    or raw_status
-                )
-                raise RunnerExecutionError(
-                    f"Orca `agent launch` prompt {status_key}={raw_status!r}: {detail}"
-                )
+        for key in ("status", "outcome"):
+            raw = info.get(key)
+            if isinstance(raw, str) and raw.strip().lower() in _BAD_LAUNCH_PROMPT_STATUSES:
+                detail = info.get("detail") or info.get("reason") or info.get("message") or raw
+                raise RunnerExecutionError(f"Orca `agent launch` prompt {key}={raw!r}: {detail}")
 
 
 def _extract_session_ref(payload: dict[str, Any]) -> str | None:
     """Extract an Orca chat session ID, strictly excluding terminal handles (`term_...`)."""
     result = _unwrap_result(payload)
-    launch = result.get("launch") if isinstance(result.get("launch"), dict) else None
-    outcome = (
-        launch.get("outcome")
-        if isinstance(launch, dict) and isinstance(launch.get("outcome"), dict)
-        else None
-    )
-    outcome_kind = _extract_launch_outcome_kind(payload)
+    launch = _as_dict(result.get("launch"))
+    outcome = _as_dict(launch.get("outcome")) if launch else None
     candidates: list[Any] = []
-    if isinstance(outcome, dict):
-        candidates.extend([outcome.get("orcaSessionId"), outcome.get("sessionId")])
-        if outcome_kind != "terminal":
+    if outcome:
+        candidates.extend((outcome.get("orcaSessionId"), outcome.get("sessionId")))
+        if _extract_launch_outcome_kind(payload) != "terminal":
             candidates.append(outcome.get("handle"))
-    if isinstance(launch, dict):
-        candidates.extend([launch.get("orcaSessionId"), launch.get("sessionId")])
-    candidates.extend(
-        [
-            result.get("orcaSessionId"),
-            result.get("sessionId"),
-            result.get("session_ref"),
-            payload.get("orcaSessionId"),
-            payload.get("sessionId"),
-            payload.get("session_ref"),
-        ]
-    )
+    if launch:
+        candidates.extend((launch.get("orcaSessionId"), launch.get("sessionId")))
+    for src in (result, payload):
+        candidates.extend((src.get("orcaSessionId"), src.get("sessionId"), src.get("session_ref")))
     for item in candidates:
-        if isinstance(item, str):
-            cleaned = item.strip()
-            if cleaned and not _is_terminal_handle(cleaned):
-                return cleaned
+        if isinstance(item, str) and (cleaned := item.strip()) and not _is_terminal_handle(cleaned):
+            return cleaned
     return None
 
 
 def _extract_request_id(payload: dict[str, Any]) -> str | None:
     result = _unwrap_result(payload)
-    launch = result.get("launch") if isinstance(result.get("launch"), dict) else None
-    launch_prompt = (
-        launch.get("prompt")
-        if isinstance(launch, dict) and isinstance(launch.get("prompt"), dict)
-        else None
-    )
-    top_prompt = result.get("prompt") if isinstance(result.get("prompt"), dict) else None
-    candidates: list[Any] = []
-    if isinstance(launch_prompt, dict):
-        candidates.extend([launch_prompt.get("requestId"), launch_prompt.get("request_id")])
-    if isinstance(top_prompt, dict):
-        candidates.extend([top_prompt.get("requestId"), top_prompt.get("request_id")])
-    for container_key in ("receipt", "send"):
-        for parent in (result, payload):
-            sub = parent.get(container_key)
-            if isinstance(sub, dict):
-                candidates.extend([sub.get("requestId"), sub.get("request_id")])
-    candidates.extend(
-        [
-            result.get("requestId"),
-            result.get("request_id"),
-            payload.get("requestId"),
-            payload.get("request_id"),
-        ]
-    )
+    launch = _as_dict(result.get("launch"))
+    sources: list[dict[str, Any]] = [
+        d
+        for d in (
+            _as_dict(launch.get("prompt")) if launch else None,
+            _as_dict(result.get("prompt")),
+            *(_as_dict(p.get(k)) for k in ("receipt", "send") for p in (result, payload)),
+            result,
+            payload,
+        )
+        if d is not None
+    ]
     for parent in (result, payload):
-        err = parent.get("error")
-        if isinstance(err, dict):
-            candidates.extend([err.get("requestId"), err.get("request_id")])
-            for nested_key in ("details", "data", "receipt"):
-                nested = err.get(nested_key)
-                if isinstance(nested, dict):
-                    candidates.extend([nested.get("requestId"), nested.get("request_id")])
-    for item in candidates:
-        if isinstance(item, str) and item.strip():
-            return item.strip()
-    return None
+        if err := _as_dict(parent.get("error")):
+            sources.append(err)
+            sources.extend(
+                d for k in ("details", "data", "receipt") if (d := _as_dict(err.get(k))) is not None
+            )
+    return _first_str(*(src.get(k) for src in sources for k in ("requestId", "request_id")))
 
 
 def _extract_message_text(entry: dict[str, Any]) -> str:
-    for key in ("text", "body", "message"):
-        val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    if direct := _first_str(*(entry.get(k) for k in ("text", "body", "message"))):
+        return direct
     content = entry.get("content")
     if isinstance(content, str) and content.strip():
         return content.strip()
     if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str) and block.strip():
-                parts.append(block.strip())
-            elif isinstance(block, dict):
-                txt = block.get("text")
-                if isinstance(txt, str) and txt.strip():
-                    parts.append(txt.strip())
-        if parts:
-            return "\n".join(parts)
+        parts = [
+            txt
+            for block in content
+            if (
+                txt := _first_str(
+                    block
+                    if isinstance(block, str)
+                    else (block.get("text") if isinstance(block, dict) else None)
+                )
+            )
+        ]
+        return "\n".join(parts)
     return ""
 
 
-def _count_transcript_entries(payload: dict[str, Any]) -> int:
-    result = _unwrap_result(payload)
+def _entry_role(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("role") or entry.get("sender") or entry.get("kind") or "").lower()
+
+
+def _find_transcript_list(result: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     for list_key in ("entries", "messages", "turns", "history"):
-        raw_list = result.get(list_key)
-        if isinstance(raw_list, list):
-            return len(raw_list)
-    return 0
+        if isinstance(raw_list := result.get(list_key), list):
+            return [item for item in raw_list if isinstance(item, dict)]
+    return None
+
+
+def _count_transcript_entries(payload: dict[str, Any]) -> int:
+    items = _find_transcript_list(_unwrap_result(payload))
+    return len(items) if items is not None else 0
 
 
 def _extract_agent_read_text(
@@ -770,73 +655,47 @@ def _extract_agent_read_text(
 ) -> str:
     """Extract ONLY the current turn's assistant output (never leaking a prior turn's reply)."""
     result = _unwrap_result(payload)
-    is_limited = bool(
-        result.get("limited")
-        or payload.get("limited")
-        or result.get("truncated")
-        or payload.get("truncated")
-        or result.get("hasMore")
-        or result.get("has_more")
-        or payload.get("hasMore")
-        or payload.get("has_more")
+    is_limited = any(
+        src.get(k)
+        for src in (result, payload)
+        for k in ("limited", "truncated", "hasMore", "has_more")
     )
 
-    for list_key in ("entries", "messages", "turns", "history"):
-        raw_list = result.get(list_key)
-        if not isinstance(raw_list, list):
-            continue
-        dict_items = [item for item in raw_list if isinstance(item, dict)]
-
-        # 1. Exact requestId match when Orca tags entries with requestId
+    if (dict_items := _find_transcript_list(result)) is not None:
+        # 1. Exact requestId match when Orca tags transcript entries with requestId
         if request_id:
-            req_matches = [
-                item
+            by_req = [
+                txt
                 for item in dict_items
                 if str(item.get("requestId") or item.get("request_id") or "").strip() == request_id
+                and _entry_role(item) in _ASSISTANT_ROLES
+                and (txt := _extract_message_text(item))
             ]
-            if req_matches:
-                assistant_for_req = [
-                    txt
-                    for item in req_matches
-                    if str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
-                    in {"assistant", "agent", "model", "reply"}
-                    and (txt := _extract_message_text(item))
-                ]
-                if assistant_for_req:
-                    return "\n".join(assistant_for_req)
+            if by_req:
+                return "\n".join(by_req)
 
-        # 2. Locate the current turn's user message (preferring exact prompt match when provided)
-        last_user_idx = -1
-        matched_prompt_idx = -1
+        # 2. Locate the current turn's user message (preferring prompt match when provided)
+        last_user_idx = matched_prompt_idx = -1
         cleaned_prompt = prompt_text.strip() if isinstance(prompt_text, str) else ""
         for idx, item in enumerate(dict_items):
-            role = str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
-            if role in {"user", "human", "prompt"}:
+            if _entry_role(item) in _USER_ROLES:
                 last_user_idx = idx
-                if cleaned_prompt:
-                    entry_txt = _extract_message_text(item)
-                    if entry_txt and (
+                if (
+                    cleaned_prompt
+                    and (entry_txt := _extract_message_text(item))
+                    and (
                         entry_txt == cleaned_prompt
                         or cleaned_prompt.startswith(entry_txt)
                         or entry_txt.startswith(cleaned_prompt)
-                    ):
-                        matched_prompt_idx = idx
-
+                    )
+                ):
+                    matched_prompt_idx = idx
         target_user_idx = matched_prompt_idx if matched_prompt_idx >= 0 else last_user_idx
 
-        # 3. Slice strictly to entries belonging to the current turn:
-        #    When Orca caps the returned sliding window (`limited: true`), `prior_entry_count`
-        #    is no longer a valid absolute offset; for turns explicitly confirmed by `agent wait`
-        #    (`status == "done"`, `outcome == "success"`), slice strictly after the current
-        #    turn's user message so output is not lost to `dict_items[limit:] == []`.
+        # 3. Slice strictly to current-turn entries (respecting capped sliding windows)
         if is_limited:
-            if turn_confirmed:
-                if target_user_idx >= 0:
-                    start_idx = target_user_idx + 1
-                elif prior_entry_count == 0:
-                    start_idx = 0
-                else:
-                    return ""
+            if turn_confirmed and target_user_idx >= 0:
+                start_idx = target_user_idx + 1
             elif prior_entry_count == 0:
                 start_idx = target_user_idx + 1 if target_user_idx >= 0 else 0
             else:
@@ -846,30 +705,24 @@ def _extract_agent_read_text(
             if target_user_idx >= 0:
                 start_idx = max(start_idx, target_user_idx + 1)
 
-        current_slice = dict_items[start_idx:]
         assistant_texts: list[str] = []
         unlabelled_texts: list[str] = []
-        for item in current_slice:
-            txt = _extract_message_text(item)
-            if not txt:
+        for item in dict_items[start_idx:]:
+            if not (txt := _extract_message_text(item)):
                 continue
-            role = str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
-            if role in {"assistant", "agent", "model", "reply"}:
+            role = _entry_role(item)
+            if role in _ASSISTANT_ROLES:
                 assistant_texts.append(txt)
             elif not role:
                 unlabelled_texts.append(txt)
-        if assistant_texts:
-            return "\n".join(assistant_texts)
-        if unlabelled_texts:
-            return "\n".join(unlabelled_texts)
-        return ""
+        return "\n".join(assistant_texts or unlabelled_texts)
 
-    for key in ("lastReply", "last_reply", "response", "text", "output"):
-        val = result.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-
-    return ""
+    return (
+        _first_str(
+            *(result.get(k) for k in ("lastReply", "last_reply", "response", "text", "output"))
+        )
+        or ""
+    )
 
 
 class OrcaCLIClient:
@@ -891,12 +744,9 @@ class OrcaCLIClient:
     ) -> None:
         self._base_env: dict[str, str] | None = dict(base_env) if base_env is not None else None
         self.cli_bin = resolve_orca_cli_bin(
-            cli_bin,
-            env=self._base_env,
-            platform=platform,
-            which_fn=which_fn,
+            cli_bin, env=self._base_env, platform=platform, which_fn=which_fn
         )
-        self.environment = environment.strip() if environment and environment.strip() else None
+        self.environment = _first_str(environment)
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
         self.max_retries = max(0, max_retries)
@@ -906,10 +756,7 @@ class OrcaCLIClient:
         self._worktree_list_limit_unsupported = False
 
     def _build_env(self) -> dict[str, str]:
-        return build_sanitized_env(
-            base_env=self._base_env,
-            extra_allow=set(ORCA_EXTRA_ENV_KEYS),
-        )
+        return build_sanitized_env(base_env=self._base_env, extra_allow=set(ORCA_EXTRA_ENV_KEYS))
 
     def _build_argv(self, args: list[str]) -> list[str]:
         if args and args[0].strip().lower() == "open":
@@ -939,6 +786,7 @@ class OrcaCLIClient:
         env = self._build_env()
         effective_timeout = timeout_sec if timeout_sec is not None else self.command_timeout_sec
         ok_codes = allowed_exit_codes if allowed_exit_codes is not None else {0}
+        cmd_label = " ".join(args[:2])
 
         for attempt in range(self.max_retries + 1):
             try:
@@ -953,14 +801,13 @@ class OrcaCLIClient:
                 )
             except FileNotFoundError as exc:
                 raise OrcaCLIError(
-                    f"Orca CLI binary not found: {self.cli_bin}",
-                    code="binary_not_found",
+                    f"Orca CLI binary not found: {self.cli_bin}", code="binary_not_found"
                 ) from exc
             except OSError as exc:
                 raise OrcaCLIError(f"Orca CLI launch failed: {exc}", code="launch_failed") from exc
             except subprocess.TimeoutExpired as exc:
                 raise OrcaCLIError(
-                    f"Orca CLI timed out after {effective_timeout}s ({' '.join(args[:2])})",
+                    f"Orca CLI timed out after {effective_timeout}s ({cmd_label})",
                     code="cli_timeout",
                 ) from exc
 
@@ -972,7 +819,6 @@ class OrcaCLIClient:
                 if is_error
                 else (None, "")
             )
-
             if (
                 is_error
                 and code == "runtime_unavailable"
@@ -985,46 +831,56 @@ class OrcaCLIClient:
 
             if proc.returncode not in ok_codes:
                 raise OrcaCLIError(
-                    f"Orca CLI failed ({' '.join(args[:2])}): {message}",
+                    f"Orca CLI failed ({cmd_label}): {message}",
                     code=code,
                     exit_code=proc.returncode,
                     payload=parsed,
                 )
-
             if explicit_error and proc.returncode == 0:
                 raise OrcaCLIError(
-                    f"Orca CLI returned error ({' '.join(args[:2])}): {message}",
+                    f"Orca CLI returned error ({cmd_label}): {message}",
                     code=code,
                     exit_code=proc.returncode,
                     payload=parsed,
                 )
-
             if parsed is None:
                 if proc.returncode == 0 and not proc.stdout.strip():
                     return proc.returncode, {}
                 raise OrcaCLIError(
-                    f"Orca CLI did not emit valid JSON ({' '.join(args[:2])}): "
-                    f"{proc.stdout.strip()[:240]}",
+                    f"Orca CLI did not emit valid JSON ({cmd_label}): {proc.stdout.strip()[:240]}",
                     code="invalid_json",
                     exit_code=proc.returncode,
                 )
             return proc.returncode, parsed
 
         raise OrcaCLIError(
-            f"Orca CLI failed after {self.max_retries + 1} attempts ({' '.join(args[:2])})",
+            f"Orca CLI failed after {self.max_retries + 1} attempts ({cmd_label})",
             code="runtime_unavailable",
         )
 
     def run_json(
-        self,
-        args: list[str],
-        *,
-        cwd: Path | None = None,
-        timeout_sec: int | None = None,
+        self, args: list[str], *, cwd: Path | None = None, timeout_sec: int | None = None
     ) -> dict[str, Any]:
         """Invoke an Orca CLI `--json` subcommand requiring exit code 0."""
         _code, payload = self.invoke_json(args, cwd=cwd, timeout_sec=timeout_sec)
         return payload
+
+    def _run_with_optional_flag(
+        self,
+        base_args: list[str],
+        flag: str,
+        value: str | None,
+        unsupported_attr: str | None = None,
+    ) -> dict[str, Any]:
+        if value and not (unsupported_attr and getattr(self, unsupported_attr)):
+            try:
+                return self.run_json([*base_args, flag, value, "--json"])
+            except OrcaCLIError as exc:
+                if not _is_unsupported_flag_error(exc, flag):
+                    raise
+                if unsupported_attr:
+                    setattr(self, unsupported_attr, True)
+        return self.run_json([*base_args, "--json"])
 
     def status(self) -> dict[str, Any]:
         """Query `orca status --json` without ever launching or focusing Orca."""
@@ -1032,8 +888,9 @@ class OrcaCLIClient:
 
     def repo_list(self) -> list[dict[str, Any]]:
         """List repositories registered with Orca."""
-        payload = self.run_json(["repo", "list", "--json"])
-        return _extract_list_items(payload, "repos", "repositories", "items")
+        return _extract_list_items(
+            self.run_json(["repo", "list", "--json"]), "repos", "repositories", "items"
+        )
 
     def repo_add(self, repo_path: Path) -> dict[str, Any]:
         """Register `repo_path` with Orca via `orca repo add --path <path> --json`."""
@@ -1044,8 +901,7 @@ class OrcaCLIClient:
         cleaned = selector.strip()
         if not cleaned:
             raise OrcaCLIError(
-                "Refusing to call `worktree show` with an empty selector.",
-                code="invalid_selector",
+                "Refusing to call `worktree show` with an empty selector.", code="invalid_selector"
             )
         return self.run_json(["worktree", "show", "--worktree", cleaned, "--json"])
 
@@ -1053,24 +909,23 @@ class OrcaCLIClient:
         self, *, repo_selector: str | None = None, limit: int | None = None
     ) -> dict[str, Any]:
         """Return raw JSON payload from `orca worktree list` (including coverage metadata)."""
-        base_args = ["worktree", "list"]
-        if repo_selector:
-            base_args.extend(["--repo", repo_selector])
-        if limit is not None and not self._worktree_list_limit_unsupported:
-            try:
-                return self.run_json([*base_args, "--limit", str(limit), "--json"])
-            except OrcaCLIError as exc:
-                if not _is_unsupported_flag_error(exc, "--limit"):
-                    raise
-                self._worktree_list_limit_unsupported = True
-        return self.run_json([*base_args, "--json"])
+        base_args = ["worktree", "list", *(["--repo", repo_selector] if repo_selector else [])]
+        return self._run_with_optional_flag(
+            base_args,
+            "--limit",
+            str(limit) if limit is not None else None,
+            "_worktree_list_limit_unsupported",
+        )
 
     def worktree_list(
         self, *, repo_selector: str | None = None, limit: int | None = None
     ) -> list[dict[str, Any]]:
         """List Orca-tracked worktrees (optionally filtered by repo selector)."""
-        payload = self.worktree_list_payload(repo_selector=repo_selector, limit=limit)
-        return _extract_list_items(payload, "worktrees", "items")
+        return _extract_list_items(
+            self.worktree_list_payload(repo_selector=repo_selector, limit=limit),
+            "worktrees",
+            "items",
+        )
 
     def worktree_create(
         self,
@@ -1095,14 +950,7 @@ class OrcaCLIClient:
             "--setup",
             setup_policy,
         ]
-        clean_branch = _normalize_branch_name(branch)
-        if clean_branch:
-            try:
-                return self.run_json([*base_args, "--branch", clean_branch, "--json"])
-            except OrcaCLIError as exc:
-                if not _is_unsupported_flag_error(exc, "--branch"):
-                    raise
-        return self.run_json([*base_args, "--json"])
+        return self._run_with_optional_flag(base_args, "--branch", _normalize_branch_name(branch))
 
     def worktree_set(
         self,
@@ -1122,8 +970,7 @@ class OrcaCLIClient:
             args.append("--unread")
         elif unread is False:
             args.append("--read")
-        args.append("--json")
-        return self.run_json(args)
+        return self.run_json([*args, "--json"])
 
     def worktree_rm(self, selector: str, *, force: bool = False) -> dict[str, Any]:
         """Remove an Orca-tracked worktree using an explicit selector (never current/active)."""
@@ -1133,11 +980,9 @@ class OrcaCLIClient:
                 f"Refusing to call `worktree rm` with implicit selector {selector!r}; "
                 "use an explicit `id:<repoId>::<worktreePath>` selector."
             )
-        args = ["worktree", "rm", "--worktree", cleaned]
-        if force:
-            args.append("--force")
-        args.append("--json")
-        return self.run_json(args)
+        return self.run_json(
+            ["worktree", "rm", "--worktree", cleaned, *(["--force"] if force else []), "--json"]
+        )
 
     def reference_add(self, selector: str, url: str) -> dict[str, Any]:
         """Attach a PR/MR/issue URL to an Orca worktree."""
@@ -1168,23 +1013,21 @@ class OrcaCLIClient:
             worktree_selector,
             "--surface",
             surface,
+            *(["--model", clean_model] if clean_model else []),
+            *(["--effort", clean_effort] if clean_effort else []),
+            "--prompt",
+            prompt,
+            "--json",
         ]
-        if clean_model:
-            args.extend(["--model", clean_model])
-        if clean_effort:
-            args.extend(["--effort", clean_effort])
-        args.extend(["--prompt", prompt, "--json"])
         return self.run_json(args)
 
     def agent_send(self, session_ref: str, prompt: str) -> dict[str, Any]:
         """Continue an existing visible Orca chat session with a follow-up prompt."""
-        clean_ref = _guard_session_ref(session_ref)
-        return self.run_json(["agent", "send", clean_ref, prompt, "--json"])
+        return self.run_json(["agent", "send", _guard_session_ref(session_ref), prompt, "--json"])
 
     def agent_show(self, session_ref: str) -> dict[str, Any]:
         """Inspect metadata for an existing Orca chat session."""
-        clean_ref = _guard_session_ref(session_ref)
-        return self.run_json(["agent", "show", clean_ref, "--json"])
+        return self.run_json(["agent", "show", _guard_session_ref(session_ref), "--json"])
 
     def agent_wait(self, request_id: str, *, timeout_sec: int) -> tuple[int, dict[str, Any]]:
         """Wait up to `timeout_sec` (clamped to Orca's 600s max) for a chat turn to complete."""
@@ -1197,15 +1040,12 @@ class OrcaCLIClient:
 
     def agent_read(self, session_ref: str, *, limit: int | None = None) -> dict[str, Any]:
         """Read conversation history / transcript for `session_ref`."""
-        clean_ref = _guard_session_ref(session_ref)
-        if limit is not None and not self._agent_read_limit_unsupported:
-            try:
-                return self.run_json(["agent", "read", clean_ref, "--limit", str(limit), "--json"])
-            except OrcaCLIError as exc:
-                if not _is_unsupported_flag_error(exc, "--limit"):
-                    raise
-                self._agent_read_limit_unsupported = True
-        return self.run_json(["agent", "read", clean_ref, "--json"])
+        return self._run_with_optional_flag(
+            ["agent", "read", _guard_session_ref(session_ref)],
+            "--limit",
+            str(limit) if limit is not None else None,
+            "_agent_read_limit_unsupported",
+        )
 
     def agent_cancel(self, session_ref: str, *, request_id: str | None = None) -> tuple[bool, str]:
         """Attempt strictly fail-closed turn cancellation via `orca agent cancel`."""
@@ -1213,10 +1053,13 @@ class OrcaCLIClient:
             clean_ref = _guard_session_ref(session_ref)
         except OrcaCLIError as exc:
             return False, str(exc)
-        args = ["agent", "cancel", clean_ref]
-        if request_id:
-            args.extend(["--request", request_id])
-        args.append("--json")
+        args = [
+            "agent",
+            "cancel",
+            clean_ref,
+            *(["--request", request_id] if request_id else []),
+            "--json",
+        ]
         try:
             payload = self.run_json(args, timeout_sec=15)
         except OrcaCLIError as exc:
@@ -1229,26 +1072,26 @@ class OrcaCLIClient:
             return False, str(exc)
 
         result = _unwrap_result(payload)
-        cancelled_flag = result.get("cancelled")
-        if cancelled_flag is None:
-            cancelled_flag = result.get("canceled")
-        if cancelled_flag is None:
-            cancelled_flag = payload.get("cancelled")
-        if cancelled_flag is None:
-            cancelled_flag = payload.get("canceled")
+        cancelled_flag = next(
+            (
+                v
+                for src in (result, payload)
+                for k in ("cancelled", "canceled")
+                if (v := src.get(k)) is not None
+            ),
+            None,
+        )
         if cancelled_flag is True:
             return True, "cancelled"
         if cancelled_flag is False:
             return False, str(result.get("detail") or result.get("reason") or "cancel refused")
-
         status = (
-            str(result.get("status") or result.get("state") or payload.get("status") or "")
-            .strip()
-            .lower()
-        )
+            _first_str(result.get("status"), result.get("state"), payload.get("status"))
+            or "unknown"
+        ).lower()
         return (
             False,
-            f"Orca CLI did not explicitly confirm cancelled=true (status={status or 'unknown'}); "
+            f"Orca CLI did not explicitly confirm cancelled=true (status={status}); "
             "preserving worktree safely",
         )
 
@@ -1257,18 +1100,10 @@ class OrcaWorktreeObserver:
     """Non-fatal `WorktreeObserver` projecting ForgeCruise lifecycle state to Orca ADE."""
 
     def __init__(
-        self,
-        sandbox: OrcaWorktreeSandbox | None = None,
-        *,
-        client: OrcaCLIClient | None = None,
+        self, sandbox: OrcaWorktreeSandbox | None = None, *, client: OrcaCLIClient | None = None
     ) -> None:
         self._sandbox = sandbox
-        if client is not None:
-            self.client = client
-        elif sandbox is not None:
-            self.client = sandbox.client
-        else:
-            self.client = OrcaCLIClient()
+        self.client = client or (sandbox.client if sandbox is not None else OrcaCLIClient())
 
     def _selector_for(self, worktree_path: Path) -> str:
         if self._sandbox is not None:
@@ -1277,46 +1112,33 @@ class OrcaWorktreeObserver:
 
     def worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
         """Return internal Orca metadata (`ade_provider`, `ade_workspace_ref`) for RunRecord."""
-        if self._sandbox is not None:
-            return self._sandbox._worktree_metadata(worktree_path)
-        return {"ade_provider": "orca"}
+        return (
+            self._sandbox._worktree_metadata(worktree_path)
+            if self._sandbox is not None
+            else {"ade_provider": "orca"}
+        )
 
     def on_worktree_status(
-        self,
-        worktree_path: Path,
-        *,
-        status: str,
-        comment: str = "",
-        needs_human: bool = False,
+        self, worktree_path: Path, *, status: str, comment: str = "", needs_human: bool = False
     ) -> None:
         """Project lifecycle status, comment, and unread attention flag to Orca (non-fatal)."""
         normalized = status.strip().lower()
-        orca_status = _ORCA_WORKSPACE_STATUS_MAP.get(normalized, "in-progress")
-        unread = bool(needs_human or normalized in {"needs_human", "needs-human"})
-        selector = self._selector_for(worktree_path)
         with contextlib.suppress(Exception):
             self.client.worktree_set(
-                selector,
-                workspace_status=orca_status,
+                self._selector_for(worktree_path),
+                workspace_status=_ORCA_WORKSPACE_STATUS_MAP.get(normalized, "in-progress"),
                 comment=comment,
-                unread=unread,
+                unread=bool(needs_human or normalized in {"needs_human", "needs-human"}),
             )
 
     def on_worktree_reference(
-        self,
-        worktree_path: Path,
-        *,
-        url: str,
-        kind: str = "pull_request",
+        self, worktree_path: Path, *, url: str, kind: str = "pull_request"
     ) -> None:
         """Attach a PR/MR reference URL to the Orca worktree (non-fatal)."""
         _ = kind
-        cleaned_url = url.strip()
-        if not cleaned_url:
-            return
-        selector = self._selector_for(worktree_path)
-        with contextlib.suppress(Exception):
-            self.client.reference_add(selector, cleaned_url)
+        if cleaned_url := url.strip():
+            with contextlib.suppress(Exception):
+                self.client.reference_add(self._selector_for(worktree_path), cleaned_url)
 
 
 class OrcaWorktreeSandbox(GitWorktreeSandbox):
@@ -1368,8 +1190,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         )
         self.orca_config = orca_config or OrcaConfig()
         self.client = client or OrcaCLIClient(
-            cli_bin=self.orca_config.cli_bin,
-            environment=self.orca_config.environment,
+            cli_bin=self.orca_config.cli_bin, environment=self.orca_config.environment
         )
         self._orca_state_lock = threading.RLock()
         self._repo_selector_cache: str | None = self.orca_config.repo_selector
@@ -1379,11 +1200,14 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         """Build an `OrcaWorktreeObserver` backed by this sandbox's private selector registry."""
         return OrcaWorktreeObserver(self, client=self.client)
 
-    def _resolve_repo_selector(self) -> str:
+    def _targeting_local_runtime(self) -> bool:
+        return not self.client.environment or self.client.environment.strip().lower() == "local"
+
+    def _find_repo_selector_readonly(self) -> str | None:
+        """Resolve Orca repo selector via cache or `repo list` without auto-registering."""
         with self._orca_state_lock:
             if self._repo_selector_cache:
                 return self._repo_selector_cache
-
         target_resolved = self.repo_root.expanduser().resolve()
         try:
             repos = self.client.repo_list()
@@ -1395,22 +1219,23 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             raw_path = entry.get("path") or entry.get("rootPath") or entry.get("repoPath")
             raw_id = entry.get("id")
             if isinstance(raw_path, str) and raw_path.strip() and isinstance(raw_id, str):
-                try:
-                    entry_resolved = Path(raw_path).expanduser().resolve()
-                except OSError:
-                    continue
-                if entry_resolved == target_resolved:
-                    selector = raw_id if raw_id.startswith("id:") else f"id:{raw_id}"
-                    with self._orca_state_lock:
-                        self._repo_selector_cache = selector
-                    return selector
+                with contextlib.suppress(OSError):
+                    if Path(raw_path).expanduser().resolve() == target_resolved:
+                        selector = raw_id if raw_id.startswith("id:") else f"id:{raw_id}"
+                        with self._orca_state_lock:
+                            self._repo_selector_cache = selector
+                        return selector
+        return None
 
+    def _resolve_repo_selector(self) -> str:
+        if selector := self._find_repo_selector_readonly():
+            return selector
+        target_resolved = self.repo_root.expanduser().resolve()
         if not self.orca_config.auto_register_repo:
             raise WorkspaceError(
                 f"Repository {target_resolved} is not registered in Orca and "
                 "`orca.auto_register_repo` is disabled."
             )
-
         try:
             added = self.client.repo_add(target_resolved)
         except OrcaCLIError as exc:
@@ -1418,8 +1243,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 f"Failed to register repository {target_resolved} in Orca: {exc}"
             ) from exc
         result = _unwrap_result(added)
-        raw_repo = result.get("repo")
-        repo_obj: dict[str, Any] = raw_repo if isinstance(raw_repo, dict) else result
+        repo_obj = _as_dict(result.get("repo")) or result
         added_id = str(repo_obj.get("id") or result.get("id") or "").strip()
         if not added_id:
             raise WorkspaceError(
@@ -1429,37 +1253,6 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         with self._orca_state_lock:
             self._repo_selector_cache = selector
         return selector
-
-    def _targeting_local_runtime(self) -> bool:
-        return not self.client.environment or self.client.environment.strip().lower() == "local"
-
-    def _find_repo_selector_readonly(self) -> str | None:
-        """Resolve Orca repo selector via cache or `repo list` without auto-registering."""
-        with self._orca_state_lock:
-            if self._repo_selector_cache:
-                return self._repo_selector_cache
-
-        target_resolved = self.repo_root.expanduser().resolve()
-        try:
-            repos = self.client.repo_list()
-        except OrcaCLIError as exc:
-            raise WorkspaceError(
-                f"Failed to list Orca repositories for {target_resolved}: {exc}"
-            ) from exc
-        for entry in repos:
-            raw_path = entry.get("path") or entry.get("rootPath") or entry.get("repoPath")
-            raw_id = entry.get("id")
-            if isinstance(raw_path, str) and raw_path.strip() and isinstance(raw_id, str):
-                try:
-                    entry_resolved = Path(raw_path).expanduser().resolve()
-                except OSError:
-                    continue
-                if entry_resolved == target_resolved:
-                    selector = raw_id if raw_id.startswith("id:") else f"id:{raw_id}"
-                    with self._orca_state_lock:
-                        self._repo_selector_cache = selector
-                    return selector
-        return None
 
     def _list_linked_git_worktrees(self) -> dict[Path, tuple[str | None, bool]]:
         """Map canonical linked Git worktree paths (excluding primary) to `(branch, exists)`."""
@@ -1471,7 +1264,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         current_wt: Path | None = None
         current_branch: str | None = None
 
-        def _commit_entry() -> None:
+        def _commit() -> None:
             if current_wt is None:
                 return
             try:
@@ -1481,20 +1274,18 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             if resolved != main_root:
                 linked[resolved] = (current_branch, current_wt.is_dir())
 
-        for raw_line in proc.stdout.splitlines():
-            line = raw_line.strip()
+        for line in (raw.strip() for raw in proc.stdout.splitlines()):
             if not line:
-                _commit_entry()
-                current_wt = None
-                current_branch = None
-                continue
-            if line.startswith("worktree "):
-                _commit_entry()
-                current_wt = Path(line[len("worktree ") :].strip())
-                current_branch = None
+                _commit()
+                current_wt = current_branch = None
+            elif line.startswith("worktree "):
+                _commit()
+                current_wt, current_branch = Path(line.removeprefix("worktree ").strip()), None
             elif line.startswith("branch "):
-                current_branch = _normalize_branch_name(line[len("branch ") :].strip()) or None
-        _commit_entry()
+                current_branch = (
+                    _normalize_branch_name(line.removeprefix("branch ").strip()) or None
+                )
+        _commit()
         return linked
 
     def _is_verified_owned_worktree(
@@ -1510,32 +1301,21 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             tracked_ref = self._worktree_refs.get(resolved_path)
         if tracked_ref is not None and (clean_id is None or tracked_ref == clean_id):
             return True
-
         if self.worktrees_root is not None:
-            try:
+            with contextlib.suppress(OSError):
                 if resolved_path.is_relative_to(self.worktrees_root.expanduser().resolve()):
                     return True
-            except OSError:
-                pass
-
-        tokens = _expected_spec_tokens(spec_id, branch_name)
-        if tokens:
+        if tokens := _expected_spec_tokens(spec_id, branch_name):
             item_name = (
                 str(item.get("name") or item.get("displayName") or "").strip()
                 if isinstance(item, Mapping)
                 else ""
             )
-            if item_name:
-                return _label_matches_spec_tokens(item_name, tokens)
-            if _label_matches_spec_tokens(resolved_path.name, tokens):
-                return True
+            return _label_matches_spec_tokens(item_name or resolved_path.name, tokens)
         return False
 
     def _verify_created_worktree(
-        self,
-        payload: dict[str, Any],
-        *,
-        repo_selector: str,
+        self, payload: dict[str, Any], *, repo_selector: str
     ) -> tuple[str, Path]:
         wt_ref, wt_path = _extract_worktree_ref_and_path(payload)
         wt_item = _extract_worktree_item(payload)
@@ -1555,13 +1335,13 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 f"Orca `worktree create` returned missing worktree directory: {wt_path}"
             )
         resolved = wt_path.expanduser().resolve()
-        if resolved == self.repo_root.expanduser().resolve():
+        main_root = self.repo_root.expanduser().resolve()
+        if resolved == main_root:
             raise WorkspaceError("Orca returned the primary checkout")
-        linked = self._list_linked_git_worktrees()
-        if resolved not in linked:
+        if resolved not in self._list_linked_git_worktrees():
             raise WorkspaceError(
                 f"Orca `worktree create` path {resolved} is not registered as a linked Git "
-                f"worktree of {self.repo_root.expanduser().resolve()}."
+                f"worktree of {main_root}."
             )
         return wt_ref, wt_path
 
@@ -1576,8 +1356,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
     ) -> tuple[str, Path] | None:
         try:
             payload = self.client.worktree_list_payload(
-                repo_selector=repo_selector or None,
-                limit=_DEFAULT_WORKTREE_LIST_LIMIT,
+                repo_selector=repo_selector or None, limit=_DEFAULT_WORKTREE_LIST_LIMIT
             )
         except OrcaCLIError as exc:
             raise WorkspaceError(f"Failed to list Orca worktrees: {exc}") from exc
@@ -1601,21 +1380,19 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 raw_path = raw_id.split("::", 1)[1].strip()
             if not raw_id or not raw_path:
                 continue
-            clean_id = raw_id[3:] if raw_id.startswith("id:") else raw_id
+            clean_id = raw_id.removeprefix("id:")
             item_repo_id = _extract_item_repo_id(item, clean_id)
             if expected_repo_id and item_repo_id and item_repo_id != expected_repo_id:
                 continue
-
             candidate_path = Path(raw_path)
             try:
                 resolved_candidate = candidate_path.expanduser().resolve()
             except OSError:
                 continue
-
-            matched = (target_path is not None and resolved_candidate == target_path) or (
-                target_branch is not None and _extract_item_branch(item) == target_branch
-            )
-            if not matched:
+            if not (
+                (target_path is not None and resolved_candidate == target_path)
+                or (target_branch is not None and _extract_item_branch(item) == target_branch)
+            ):
                 continue
 
             if expected_repo_id and item_repo_id != expected_repo_id:
@@ -1633,7 +1410,6 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     f"Orca worktree {clean_id!r} points to the primary checkout {main_root}; "
                     "refusing to reuse or modify."
                 )
-
             if target_branch is not None:
                 linked_info = linked_worktrees.get(resolved_candidate)
                 if linked_info is None or not linked_info[1] or not candidate_path.is_dir():
@@ -1653,14 +1429,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                         f"{target_branch!r} is not verified as ForgeCruise-owned; refusing to "
                         "reuse or reset."
                     )
-
             matches.append((clean_id, candidate_path))
 
         if len(matches) > 1:
-            match_paths = ", ".join(str(p) for _, p in matches)
             raise WorkspaceError(
-                f"Ambiguous Orca worktree match ({len(matches)} worktrees: {match_paths}); "
-                "refusing to reuse."
+                f"Ambiguous Orca worktree match ({len(matches)} worktrees: "
+                f"{', '.join(str(p) for _, p in matches)}); refusing to reuse."
             )
         if len(matches) == 1:
             return matches[0]
@@ -1671,12 +1445,14 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         return None
 
     def _find_git_worktree_for_branch(self, branch_name: str) -> Path | None:
-        """Inspect `git worktree list --porcelain` for a linked worktree holding `branch_name`."""
         target_branch = _normalize_branch_name(branch_name)
         if not target_branch:
             return None
-        linked = self._list_linked_git_worktrees()
-        holders = [path for path, (br, _exists) in linked.items() if br == target_branch]
+        holders = [
+            path
+            for path, (br, _exists) in self._list_linked_git_worktrees().items()
+            if br == target_branch
+        ]
         if len(holders) > 1:
             raise WorkspaceError(
                 f"Ambiguous Git worktrees holding branch {target_branch!r}: "
@@ -1684,35 +1460,39 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             )
         return holders[0] if holders else None
 
-    def _ensure_no_unverified_branch_holder(
+    def _guard_other_branch_holder(
         self,
         branch_name: str,
         *,
         spec_id: str | None = None,
         exclude_path: Path | None = None,
+        detach_verified: bool = False,
     ) -> None:
-        """Fail closed if another unverified linked Git worktree currently holds `branch_name`."""
+        """Fail closed on unverified holder of `branch_name`; optionally detach owned."""
         holder_wt = self._find_git_worktree_for_branch(branch_name)
         if holder_wt is None:
             return
-        resolved_holder = holder_wt.expanduser().resolve()
+        try:
+            holder_resolved = holder_wt.expanduser().resolve()
+        except OSError:
+            holder_resolved = holder_wt
         if exclude_path is not None:
-            try:
-                if resolved_holder == exclude_path.expanduser().resolve():
+            with contextlib.suppress(OSError):
+                if holder_resolved == exclude_path.expanduser().resolve():
                     return
-            except OSError:
-                pass
         if not holder_wt.is_dir():
+            if detach_verified:
+                self._run_git(["worktree", "prune"], check=False)
             return
         if not self._is_verified_owned_worktree(
-            resolved_holder,
-            spec_id=spec_id,
-            branch_name=branch_name,
+            holder_resolved, spec_id=spec_id, branch_name=branch_name
         ):
             raise WorkspaceError(
-                f"Branch {branch_name!r} is checked out in unverified worktree {resolved_holder}; "
+                f"Branch {branch_name!r} is checked out in unverified worktree {holder_resolved}; "
                 "refusing to detach or reset."
             )
+        if detach_verified:
+            self._run_git(["checkout", "--detach"], cwd=holder_wt, check=True)
 
     def _resolve_worktree_ref(
         self,
@@ -1723,82 +1503,69 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
     ) -> str | None:
         resolved = worktree_path.expanduser().resolve()
         with self._orca_state_lock:
-            cached = self._worktree_refs.get(resolved)
-        if cached:
-            return cached
+            if cached := self._worktree_refs.get(resolved):
+                return cached
         if not allow_lookup:
             return None
 
-        # 1. O(1) exact lookup via `orca worktree show --worktree path:<resolved> --json`
-        show_unsupported = False
         try:
             shown = self.client.worktree_show(f"path:{resolved}")
         except OrcaCLIError as exc:
             if _is_selector_not_found(exc):
                 return None
-            if _is_unsupported_subcommand(exc, "show"):
-                show_unsupported = True
-            else:
+            if not _is_unsupported_subcommand(exc, "show"):
                 if raise_on_lookup_error:
                     raise WorkspaceError(
                         f"Failed to look up Orca worktree {resolved}: {exc}"
                     ) from exc
                 return None
-        else:
-            wt_item = _extract_worktree_item(shown)
-            wt_ref, wt_path = _extract_worktree_ref_and_path(shown)
-            if wt_path.expanduser().resolve() != resolved:
-                if raise_on_lookup_error:
-                    raise WorkspaceError(
-                        f"Orca `worktree show` returned mismatched path {wt_path} for {resolved}."
-                    )
-                return None
-            if not _is_local_execution_host(
-                wt_item, targeting_local=self._targeting_local_runtime()
-            ):
-                if raise_on_lookup_error:
-                    raise WorkspaceError(
-                        f"Orca `worktree show` returned non-local worktree {wt_ref!r} "
-                        f"for {resolved}."
-                    )
-                return None
-            with self._orca_state_lock:
-                self._worktree_refs[resolved] = wt_ref
-            return wt_ref
-
-        # 2. Fallback to repo-scoped `worktree list` ONLY when `worktree show` is unsupported
-        if show_unsupported:
+            # Fallback to repo-scoped `worktree list` ONLY when `worktree show` is unsupported
             try:
                 repo_selector = self._find_repo_selector_readonly()
-                if repo_selector is None:
-                    return None
-                found = self._find_existing_orca_worktree(
-                    repo_selector=repo_selector,
-                    worktree_path=resolved,
-                    require_ownership=False,
+                found = (
+                    self._find_existing_orca_worktree(
+                        repo_selector=repo_selector, worktree_path=resolved, require_ownership=False
+                    )
+                    if repo_selector is not None
+                    else None
                 )
             except WorkspaceError:
                 if raise_on_lookup_error:
                     raise
                 return None
-            if found is not None:
-                ref, _path = found
-                with self._orca_state_lock:
-                    self._worktree_refs[resolved] = ref
-                return ref
-        return None
+            if found is None:
+                return None
+            wt_ref = found[0]
+        else:
+            wt_item = _extract_worktree_item(shown)
+            wt_ref, wt_path = _extract_worktree_ref_and_path(shown)
+            err_msg = (
+                f"Orca `worktree show` returned mismatched path {wt_path} for {resolved}."
+                if wt_path.expanduser().resolve() != resolved
+                else (
+                    f"Orca `worktree show` returned non-local worktree {wt_ref!r} for {resolved}."
+                    if not _is_local_execution_host(
+                        wt_item, targeting_local=self._targeting_local_runtime()
+                    )
+                    else None
+                )
+            )
+            if err_msg:
+                if raise_on_lookup_error:
+                    raise WorkspaceError(err_msg)
+                return None
+
+        with self._orca_state_lock:
+            self._worktree_refs[resolved] = wt_ref
+        return wt_ref
 
     def _worktree_selector(self, worktree_path: Path, *, allow_lookup: bool = False) -> str:
         ref = self._resolve_worktree_ref(worktree_path, allow_lookup=allow_lookup)
-        if ref:
-            return f"id:{ref}"
-        return f"path:{worktree_path.expanduser().resolve()}"
+        return f"id:{ref}" if ref else f"path:{worktree_path.expanduser().resolve()}"
 
     def _worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
-        """Internal Orca ADE metadata registry helper (not exposed on `WorkspaceSandbox`)."""
         meta = {"ade_provider": "orca"}
-        ref = self._resolve_worktree_ref(worktree_path, allow_lookup=False)
-        if ref:
+        if ref := self._resolve_worktree_ref(worktree_path, allow_lookup=False):
             meta["ade_workspace_ref"] = ref
         return meta
 
@@ -1820,8 +1587,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         main_root = self.repo_root.expanduser().resolve()
         if resolved == main_root:
             raise WorkspaceError("Orca returned the primary checkout")
-        linked = self._list_linked_git_worktrees()
-        if resolved not in linked:
+        if resolved not in self._list_linked_git_worktrees():
             raise WorkspaceError(
                 f"Refusing to mutate {resolved}: not registered as a linked Git worktree of "
                 f"{main_root}."
@@ -1838,10 +1604,9 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             and self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout
         ):
             raise WorkspaceError("Refusing dirty Orca worktree")
+
         current_proc = self._run_git(
-            ["symbolic-ref", "--short", "-q", "HEAD"],
-            cwd=worktree_path,
-            check=False,
+            ["symbolic-ref", "--short", "-q", "HEAD"], cwd=worktree_path, check=False
         )
         current_branch = (
             _normalize_branch_name(current_proc.stdout) if current_proc.returncode == 0 else ""
@@ -1855,46 +1620,77 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
             return
 
-        # If another linked worktree still holds `normalized_branch` (Git 2.44+ exclusivity),
-        # detach ONLY if it is verified as ForgeCruise-owned; never detach unverified checkouts.
-        holder_wt = self._find_git_worktree_for_branch(normalized_branch)
-        if holder_wt is not None:
-            try:
-                holder_resolved = holder_wt.expanduser().resolve()
-                same_dir = holder_resolved == resolved
-            except OSError:
-                holder_resolved = holder_wt
-                same_dir = False
-            if not same_dir:
-                if holder_wt.is_dir():
-                    if not self._is_verified_owned_worktree(
-                        holder_resolved,
-                        spec_id=spec_id,
-                        branch_name=normalized_branch,
-                    ):
-                        raise WorkspaceError(
-                            f"Branch {normalized_branch!r} is checked out in unverified worktree "
-                            f"{holder_resolved}; refusing to detach."
-                        )
-                    self._run_git(["checkout", "--detach"], cwd=holder_wt, check=True)
-                else:
-                    self._run_git(["worktree", "prune"], check=False)
-
+        self._guard_other_branch_holder(
+            normalized_branch, spec_id=spec_id, exclude_path=resolved, detach_verified=True
+        )
         local_proc = self._run_git(
             ["rev-parse", "--verify", f"refs/heads/{normalized_branch}"],
             cwd=worktree_path,
             check=False,
         )
-        if local_proc.returncode == 0 and local_proc.stdout.strip() == commit_sha:
-            self._run_git(["checkout", normalized_branch], cwd=worktree_path, check=True)
-        else:
-            self._run_git(
-                ["checkout", "-B", normalized_branch, commit_sha],
-                cwd=worktree_path,
-                check=True,
-            )
+        checkout_args = (
+            ["checkout", normalized_branch]
+            if local_proc.returncode == 0 and local_proc.stdout.strip() == commit_sha
+            else ["checkout", "-B", normalized_branch, commit_sha]
+        )
+        self._run_git(checkout_args, cwd=worktree_path, check=True)
         if clean_untracked:
             self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
+
+    def _acquire_worktree(
+        self,
+        *,
+        spec_id: str,
+        branch_name: str,
+        align_sha: str,
+        create_base_branch: str,
+        reset_if_on_branch: bool,
+        clean_untracked: bool = False,
+        pass_branch_if_new: bool = False,
+        create_error_context: str,
+    ) -> Path:
+        repo_selector = self._resolve_repo_selector()
+        clean_name = spec_id.strip().upper()
+        normalized_branch = _normalize_branch_name(branch_name)
+        existing = self._find_existing_orca_worktree(
+            repo_selector=repo_selector, spec_id=clean_name, branch_name=normalized_branch
+        )
+        if existing is not None and existing[1].is_dir():
+            wt_ref, wt_path = existing
+        else:
+            self._guard_other_branch_holder(normalized_branch, spec_id=clean_name)
+            create_branch: str | None = None
+            if pass_branch_if_new:
+                local_ref = self._run_git(
+                    ["rev-parse", "--verify", f"refs/heads/{normalized_branch}"], check=False
+                )
+                create_branch = None if local_ref.returncode == 0 else normalized_branch
+            try:
+                created = self.client.worktree_create(
+                    repo_selector=repo_selector,
+                    name=clean_name,
+                    base_branch=create_base_branch,
+                    branch=create_branch,
+                    setup_policy=self.orca_config.setup_policy,
+                )
+            except OrcaCLIError as exc:
+                raise WorkspaceError(
+                    f"Failed to create Orca {create_error_context}: {exc}"
+                ) from exc
+            wt_ref, wt_path = self._verify_created_worktree(created, repo_selector=repo_selector)
+
+        self._align_worktree_checkout(
+            wt_path,
+            normalized_branch,
+            align_sha,
+            spec_id=clean_name,
+            verified_owned=True,
+            reset_if_on_branch=reset_if_on_branch,
+            clean_untracked=clean_untracked,
+        )
+        with self._orca_state_lock:
+            self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+        return wt_path
 
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
@@ -1902,63 +1698,16 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         """Create or safely reuse an Orca-tracked worktree aligned to `branch_name`."""
         with self.repo_locks.git_admin():
             base_sha = self._resolve_target_sha(target_branch)
-            repo_selector = self._resolve_repo_selector()
-            clean_name = spec_id.strip().upper()
-            normalized_branch = _normalize_branch_name(branch_name)
-
-            # Reuse verified existing Orca worktree holding `branch_name` (e.g. retry over
-            # `keep_worktree_on_needs_human=True`) to honor Git 2.44+ branch exclusivity.
-            existing = self._find_existing_orca_worktree(
-                repo_selector=repo_selector,
-                spec_id=clean_name,
-                branch_name=normalized_branch,
+            wt_path = self._acquire_worktree(
+                spec_id=spec_id,
+                branch_name=branch_name,
+                align_sha=base_sha,
+                create_base_branch=target_branch,
+                reset_if_on_branch=True,
+                clean_untracked=True,
+                pass_branch_if_new=True,
+                create_error_context=f"worktree for {spec_id.strip().upper()}",
             )
-            if existing is not None and existing[1].is_dir():
-                wt_ref, wt_path = existing
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_branch,
-                    base_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=True,
-                    clean_untracked=True,
-                )
-            else:
-                self._ensure_no_unverified_branch_holder(normalized_branch, spec_id=clean_name)
-                local_ref = self._run_git(
-                    ["rev-parse", "--verify", f"refs/heads/{normalized_branch}"],
-                    check=False,
-                )
-                create_branch = None if local_ref.returncode == 0 else normalized_branch
-                try:
-                    created = self.client.worktree_create(
-                        repo_selector=repo_selector,
-                        name=clean_name,
-                        base_branch=target_branch,
-                        branch=create_branch,
-                        setup_policy=self.orca_config.setup_policy,
-                    )
-                except OrcaCLIError as exc:
-                    raise WorkspaceError(
-                        f"Failed to create Orca worktree for {clean_name}: {exc}"
-                    ) from exc
-
-                wt_ref, wt_path = self._verify_created_worktree(
-                    created, repo_selector=repo_selector
-                )
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_branch,
-                    base_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=True,
-                    clean_untracked=True,
-                )
-
-            with self._orca_state_lock:
-                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
             return wt_path, base_sha
 
     def checkout_existing_branch(
@@ -1968,54 +1717,15 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         with self.repo_locks.git_admin():
             self._resolve_target_sha(target_branch)
             branch_sha = self._resolve_target_sha(branch_name)
-            repo_selector = self._resolve_repo_selector()
-            clean_name = spec_id.strip().upper()
-            normalized_branch = _normalize_branch_name(branch_name)
-
-            existing = self._find_existing_orca_worktree(
-                repo_selector=repo_selector,
-                spec_id=clean_name,
-                branch_name=normalized_branch,
+            wt_path = self._acquire_worktree(
+                spec_id=spec_id,
+                branch_name=branch_name,
+                align_sha=branch_sha,
+                create_base_branch=target_branch,
+                reset_if_on_branch=False,
+                create_error_context=f"worktree for existing branch {branch_name!r}",
             )
-            if existing is not None:
-                wt_ref, wt_path = existing
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_branch,
-                    branch_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=False,
-                )
-            else:
-                self._ensure_no_unverified_branch_holder(normalized_branch, spec_id=clean_name)
-                try:
-                    created = self.client.worktree_create(
-                        repo_selector=repo_selector,
-                        name=clean_name,
-                        base_branch=target_branch,
-                        setup_policy=self.orca_config.setup_policy,
-                    )
-                except OrcaCLIError as exc:
-                    raise WorkspaceError(
-                        f"Failed to create Orca worktree for existing branch {branch_name!r}: {exc}"
-                    ) from exc
-                wt_ref, wt_path = self._verify_created_worktree(
-                    created, repo_selector=repo_selector
-                )
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_branch,
-                    branch_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=False,
-                )
-
-            with self._orca_state_lock:
-                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
-            merge_base_sha = self.resolve_base_sha(wt_path, target_branch)
-            return wt_path, merge_base_sha
+            return wt_path, self.resolve_base_sha(wt_path, target_branch)
 
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
@@ -2024,57 +1734,17 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         with self.repo_locks.git_admin():
             target_sha = self._resolve_target_sha(target_branch)
             source_sha = self._resolve_target_sha(source_branch)
-            repo_selector = self._resolve_repo_selector()
-            clean_name = spec_id.strip().upper()
-            normalized_source = _normalize_branch_name(source_branch)
-
-            existing = self._find_existing_orca_worktree(
-                repo_selector=repo_selector,
-                spec_id=clean_name,
-                branch_name=normalized_source,
+            wt_path = self._acquire_worktree(
+                spec_id=spec_id,
+                branch_name=source_branch,
+                align_sha=source_sha,
+                create_base_branch=source_branch,
+                reset_if_on_branch=False,
+                create_error_context=f"promotion worktree for {source_branch!r}",
             )
-            if existing is not None:
-                wt_ref, wt_path = existing
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_source,
-                    source_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=False,
-                )
-            else:
-                self._ensure_no_unverified_branch_holder(normalized_source, spec_id=clean_name)
-                try:
-                    created = self.client.worktree_create(
-                        repo_selector=repo_selector,
-                        name=clean_name,
-                        base_branch=source_branch,
-                        setup_policy=self.orca_config.setup_policy,
-                    )
-                except OrcaCLIError as exc:
-                    raise WorkspaceError(
-                        f"Failed to create Orca promotion worktree for {source_branch!r}: {exc}"
-                    ) from exc
-                wt_ref, wt_path = self._verify_created_worktree(
-                    created, repo_selector=repo_selector
-                )
-                self._align_worktree_checkout(
-                    wt_path,
-                    normalized_source,
-                    source_sha,
-                    spec_id=clean_name,
-                    verified_owned=True,
-                    reset_if_on_branch=False,
-                )
-
-            with self._orca_state_lock:
-                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
             head_sha = self.get_head_sha(wt_path)
             merge_base_sha = self._run_git(
-                ["merge-base", target_sha, head_sha],
-                cwd=wt_path,
-                check=True,
+                ["merge-base", target_sha, head_sha], cwd=wt_path, check=True
             ).stdout.strip()
             return wt_path, merge_base_sha, head_sha
 
@@ -2084,11 +1754,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             resolved = worktree_path.expanduser().resolve()
             if resolved == self.repo_root.expanduser().resolve():
                 raise WorkspaceError("Refusing to remove primary Orca checkout")
-
             ref = self._resolve_worktree_ref(
-                worktree_path,
-                allow_lookup=True,
-                raise_on_lookup_error=True,
+                worktree_path, allow_lookup=True, raise_on_lookup_error=True
             )
             if ref is not None:
                 if ref.strip().lower() in {"current", "active"}:
@@ -2133,10 +1800,9 @@ class OrcaAgentRunner:
     ) -> None:
         self.orca_config = orca_config or OrcaConfig()
         self.client = client or OrcaCLIClient(
-            cli_bin=self.orca_config.cli_bin,
-            environment=self.orca_config.environment,
+            cli_bin=self.orca_config.cli_bin, environment=self.orca_config.environment
         )
-        self.model = model.strip() if isinstance(model, str) and model.strip() else None
+        self.model = _first_str(model)
         self.effort = effort
         self.coding_timeout_sec = (
             coding_timeout_sec if coding_timeout_sec is not None else DEFAULT_CODING_TIMEOUT_SEC
@@ -2147,9 +1813,6 @@ class OrcaAgentRunner:
         self._sandbox = sandbox
         self._monotonic: Callable[[], float] = monotonic_fn or time.monotonic
         self._sleep: Callable[[float], None] = sleep_fn or time.sleep
-
-    def _effective_timeout(self, request_timeout: int | None, *, stage_timeout: int) -> int:
-        return request_timeout or self.orca_config.turn_timeout_sec or stage_timeout
 
     def _worktree_selector(self, worktree_path: Path) -> str:
         if self._sandbox is not None:
@@ -2165,9 +1828,8 @@ class OrcaAgentRunner:
         prompt_text: str | None = None,
     ) -> str:
         try:
-            read_payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
             text = _extract_agent_read_text(
-                read_payload,
+                self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT),
                 prior_entry_count=prior_entry_count,
                 request_id=request_id,
                 turn_confirmed=False,
@@ -2175,9 +1837,7 @@ class OrcaAgentRunner:
             )
         except Exception:
             return ""
-        if len(text) <= 2400:
-            return text
-        return f"{text[:2400]}\n... [truncated]"
+        return text if len(text) <= 2400 else f"{text[:2400]}\n... [truncated]"
 
     def _handle_stop_cancellation(self, session_ref: str, *, request_id: str | None = None) -> None:
         confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)
@@ -2197,8 +1857,7 @@ class OrcaAgentRunner:
         prior_entry_count: int = 0,
         prompt_text: str | None = None,
     ) -> None:
-        now = self._monotonic()
-        elapsed_ms = int((now - start_monotonic) * 1000)
+        elapsed_ms = int((self._monotonic() - start_monotonic) * 1000)
         confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)
         partial = self._best_effort_partial_output(
             session_ref,
@@ -2209,16 +1868,11 @@ class OrcaAgentRunner:
         msg = (
             f"Orca agent turn timed out after {timeout_sec}s"
             if confirmed
-            else (
-                f"Orca agent turn timed out after {timeout_sec}s and turn cancellation "
-                f"could not be confirmed ({detail})"
-            )
+            else f"Orca agent turn timed out after {timeout_sec}s and turn cancellation "
+            f"could not be confirmed ({detail})"
         )
         err = RunnerTimeoutError(
-            msg,
-            timeout_sec=timeout_sec,
-            elapsed_ms=elapsed_ms,
-            partial_output=partial,
+            msg, timeout_sec=timeout_sec, elapsed_ms=elapsed_ms, partial_output=partial
         )
         err.cancellation_confirmed = confirmed  # type: ignore[attr-defined]
         raise err
@@ -2238,9 +1892,7 @@ class OrcaAgentRunner:
         while True:
             if stop_event is not None and stop_event.is_set():
                 self._handle_stop_cancellation(session_ref, request_id=request_id)
-
-            now = self._monotonic()
-            remaining = deadline - now
+            remaining = deadline - self._monotonic()
             if remaining <= 0:
                 self._raise_timeout_with_cancel(
                     session_ref=session_ref,
@@ -2260,8 +1912,8 @@ class OrcaAgentRunner:
             before_call = self._monotonic()
             exit_code, payload = self.client.agent_wait(request_id, timeout_sec=chunk)
             result = _unwrap_result(payload)
-            status = str(result.get("status") or payload.get("status") or "").strip().lower()
-            outcome = str(result.get("outcome") or payload.get("outcome") or "").strip().lower()
+            status = (_first_str(result.get("status"), payload.get("status")) or "").lower()
+            outcome = (_first_str(result.get("outcome"), payload.get("outcome")) or "").lower()
 
             if status == "done":
                 if outcome == "success":
@@ -2271,14 +1923,6 @@ class OrcaAgentRunner:
                     f"Orca agent turn completed without outcome='success' "
                     f"(outcome={outcome or 'missing'}): {detail}"
                 )
-
-            if status == "shared":
-                detail = str(result.get("detail") or result.get("reason") or "shared")
-                raise OrcaCancellationUnconfirmedError(
-                    f"Orca agent wait returned unattributable status='shared' for "
-                    f"{session_ref}: {detail}; preserving worktree."
-                )
-
             if status == "refused":
                 detail = str(result.get("detail") or result.get("reason") or "refused")
                 raise _OrcaSessionUnavailableError(
@@ -2287,14 +1931,12 @@ class OrcaAgentRunner:
                     exit_code=exit_code,
                     payload=payload,
                 )
-
-            if status in {"fenced", "unproven"}:
+            if status in {"shared", "fenced", "unproven"}:
                 detail = str(result.get("detail") or result.get("reason") or status)
                 raise OrcaCancellationUnconfirmedError(
-                    f"Orca chat session {session_ref} returned status={status!r} after turn "
-                    f"acceptance: {detail}; preserving worktree."
+                    f"Orca chat session {session_ref} returned status={status!r}: {detail}; "
+                    "preserving worktree."
                 )
-
             if status == "timed_out" or exit_code == 2:
                 if stop_event is not None and stop_event.is_set():
                     self._handle_stop_cancellation(session_ref, request_id=request_id)
@@ -2309,11 +1951,9 @@ class OrcaAgentRunner:
                         prompt_text=prompt_text,
                     )
                 if after_call <= before_call:
-                    delay = min(
-                        self.orca_config.poll_interval_sec,
-                        max(0.0, deadline - after_call),
+                    self._sleep(
+                        min(self.orca_config.poll_interval_sec, max(0.0, deadline - after_call))
                     )
-                    self._sleep(delay)
                 continue
 
             detail = str(
@@ -2339,10 +1979,9 @@ class OrcaAgentRunner:
         while True:
             if stop_event is not None and stop_event.is_set():
                 self._handle_stop_cancellation(session_ref, request_id=request_id)
-
             payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
             result = _unwrap_result(payload)
-            state = str(result.get("state") or payload.get("state") or "").strip().lower()
+            state = (_first_str(result.get("state"), payload.get("state")) or "").lower()
             if state in _FAILED_AGENT_STATES:
                 detail = str(result.get("error") or result.get("detail") or state)
                 raise RunnerExecutionError(f"Orca agent session failed ({state}): {detail}")
@@ -2360,6 +1999,96 @@ class OrcaAgentRunner:
                 )
             self._sleep(min(self.orca_config.poll_interval_sec, max(0.0, deadline - now)))
 
+    def _build_coding_result(self, session_ref: str, text: str, elapsed_ms: int) -> CodingResult:
+        return CodingResult(
+            summary=text.splitlines()[0][:160] if text else "Orca coding completed",
+            output_log=text,
+            duration_ms=elapsed_ms,
+            session_ref=session_ref,
+        )
+
+    def _try_continue_session(
+        self,
+        *,
+        session_ref: str,
+        prompt: str,
+        timeout_sec: int,
+        start_monotonic: float,
+        stop_event: threading.Event | None,
+    ) -> CodingResult | None:
+        """Continue a chat session; return None ONLY on confirmed pre-acceptance refusal."""
+        prior_entry_count = 0
+        with contextlib.suppress(OrcaCLIError):
+            prior_entry_count = _count_transcript_entries(
+                self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
+            )
+
+        try:
+            send_payload = self.client.agent_send(session_ref, prompt)
+        except OrcaCLIError as exc:
+            if receipt_id := _extract_request_id(exc.payload or {}):
+                send_payload = {"requestId": receipt_id}
+            else:
+                code = (exc.code or "").strip().lower()
+                status = str(_unwrap_result(exc.payload or {}).get("status") or "").lower()
+                if code in _PRE_ACCEPTANCE_SEND_REJECTION_CODES or status == "refused":
+                    return None
+                raise OrcaCancellationUnconfirmedError(
+                    f"Cannot verify ambiguous Orca `agent send` on {session_ref}: {exc}; "
+                    "preserving worktree."
+                ) from exc
+
+        send_result = _unwrap_result(send_payload)
+        send_status = (
+            _first_str(send_result.get("status"), send_payload.get("status")) or ""
+        ).lower()
+        request_id = _extract_request_id(send_payload)
+        if send_status == "refused" and not request_id:
+            return None
+        if not request_id:
+            raise OrcaCancellationUnconfirmedError(
+                f"Ambiguous Orca `agent send` returned no requestId "
+                f"(status={send_status or 'unknown'}); preserving worktree."
+            )
+
+        try:
+            self._wait_for_request(
+                session_ref=session_ref,
+                request_id=request_id,
+                timeout_sec=timeout_sec,
+                start_monotonic=start_monotonic,
+                prior_entry_count=prior_entry_count,
+                prompt_text=prompt,
+                stop_event=stop_event,
+            )
+        except _OrcaSessionUnavailableError as exc:
+            if exc.code == "refused":
+                return None
+            raise OrcaCancellationUnconfirmedError(str(exc)) from exc
+        except OrcaCLIError as exc:
+            raise OrcaCancellationUnconfirmedError(
+                f"Orca `agent wait` failed for accepted turn {request_id} on {session_ref}: {exc}; "
+                "preserving worktree."
+            ) from exc
+
+        try:
+            read_payload = self.client.agent_read(session_ref, limit=_ORCA_AGENT_READ_LIMIT)
+        except OrcaCLIError as exc:
+            raise RunnerExecutionError(
+                f"Orca `agent read` failed after accepted turn on {session_ref}: {exc}"
+            ) from exc
+
+        text = _extract_agent_read_text(
+            read_payload,
+            prior_entry_count=prior_entry_count,
+            request_id=request_id,
+            turn_confirmed=True,
+            prompt_text=prompt,
+        )
+        return self._build_coding_result(
+            session_ref, text, int((self._monotonic() - start_monotonic) * 1000)
+        )
+
     def _launch_and_collect(
         self,
         *,
@@ -2374,11 +2103,10 @@ class OrcaAgentRunner:
     ) -> tuple[str, str, int]:
         if stop_event is not None and stop_event.is_set():
             raise RunnerExecutionError("Orca agent launch cancelled by stop_event")
-        selector = self._worktree_selector(worktree_path)
         try:
             launch_payload = self.client.agent_launch(
                 agent=agent,
-                worktree_selector=selector,
+                worktree_selector=self._worktree_selector(worktree_path),
                 prompt=prompt,
                 surface=self.orca_config.surface,
                 model=model,
@@ -2388,14 +2116,15 @@ class OrcaAgentRunner:
             raise RunnerExecutionError(f"Orca agent launch failed: {exc}") from exc
 
         _validate_launch_prompt(launch_payload)
-        outcome_kind = _extract_launch_outcome_kind(launch_payload)
-        if self.orca_config.surface == "chat" and outcome_kind == "terminal":
+        if (
+            self.orca_config.surface == "chat"
+            and _extract_launch_outcome_kind(launch_payload) == "terminal"
+        ):
             raise RunnerExecutionError(
                 "Orca `agent launch` fell back to a terminal surface "
                 "(`outcome.kind == 'terminal'`) while `orca.surface='chat'` is configured; "
                 "cannot track or resume a terminal handle as a chat session."
             )
-
         session_ref = _extract_session_ref(launch_payload)
         if not session_ref:
             raise RunnerExecutionError(
@@ -2411,7 +2140,6 @@ class OrcaAgentRunner:
                     request_id=request_id,
                     timeout_sec=timeout_sec,
                     start_monotonic=start_monotonic,
-                    prior_entry_count=0,
                     prompt_text=prompt,
                     stop_event=stop_event,
                 )
@@ -2429,7 +2157,6 @@ class OrcaAgentRunner:
                 session_ref=session_ref,
                 timeout_sec=timeout_sec,
                 start_monotonic=start_monotonic,
-                prior_entry_count=0,
                 prompt_text=prompt,
                 stop_event=stop_event,
             )
@@ -2441,8 +2168,7 @@ class OrcaAgentRunner:
             turn_confirmed=turn_confirmed,
             prompt_text=prompt,
         )
-        elapsed_ms = int((self._monotonic() - start_monotonic) * 1000)
-        return session_ref, text, elapsed_ms
+        return session_ref, text, int((self._monotonic() - start_monotonic) * 1000)
 
     def run_coding(
         self,
@@ -2454,133 +2180,35 @@ class OrcaAgentRunner:
         """Run Coding or Auto-Fix in a visible Orca session, continuing chat sessions safely."""
         if stop_event is not None and stop_event.is_set():
             raise RunnerExecutionError("Orca coding cancelled by stop_event")
-
-        effective_timeout = self._effective_timeout(
-            request.timeout_sec, stage_timeout=self.coding_timeout_sec
+        effective_timeout = (
+            request.timeout_sec or self.orca_config.turn_timeout_sec or self.coding_timeout_sec
         )
-        effective_model = (
-            request.model.strip()
-            if isinstance(request.model, str) and request.model.strip()
-            else self.model
-        )
+        effective_model = _first_str(request.model) or self.model
         effective_effort = request.effort if request.effort is not None else self.effort
-        effort_str = effective_effort.value if effective_effort is not None else None
-        effective_model, effort_str = _validate_model_and_effort(effective_model, effort_str)
-
+        effective_model, effort_str = _validate_model_and_effort(
+            effective_model, effective_effort.value if effective_effort is not None else None
+        )
         if request.session_ref and _is_terminal_handle(request.session_ref):
             raise RunnerExecutionError(
                 f"Refusing to resume terminal handle {request.session_ref!r} as an Orca chat "
                 "session; expected an Orca session ID."
             )
-
         prompt = build_coding_prompt(request, lessons)
         if len(prompt.encode()) >= 128 * 1024:
             raise RunnerExecutionError(
                 "Orca prompt exceeds argv limit, reduce context or use a stdin runner"
             )
         start = self._monotonic()
-
         if request.session_ref and self.orca_config.surface == "chat":
-            prior_entry_count = 0
-            with contextlib.suppress(OrcaCLIError):
-                prior = self.client.agent_read(request.session_ref, limit=_ORCA_AGENT_READ_LIMIT)
-                prior_entry_count = _count_transcript_entries(prior)
-
-            # Phase 1: attempt `agent send`. Fall back to `agent launch` ONLY when `agent send`
-            # definitively failed before accepting/starting a turn (and returned no requestId).
-            send_payload: dict[str, Any] | None = None
-            try:
-                send_payload = self.client.agent_send(request.session_ref, prompt)
-            except OrcaCLIError as exc:
-                receipt_id = _extract_request_id(exc.payload or {})
-                if receipt_id:
-                    # Preserve receipt from error payload; never discard it or double-launch.
-                    send_payload = {"requestId": receipt_id}
-                else:
-                    code = (exc.code or "").strip().lower()
-                    status = str(_unwrap_result(exc.payload or {}).get("status") or "").lower()
-                    pre_acceptance_rejected = (
-                        code in _PRE_ACCEPTANCE_SEND_REJECTION_CODES or status == "refused"
-                    )
-                    if pre_acceptance_rejected:
-                        send_payload = None
-                    else:
-                        raise OrcaCancellationUnconfirmedError(
-                            f"Cannot verify ambiguous Orca `agent send` on "
-                            f"{request.session_ref}: {exc}; preserving worktree."
-                        ) from exc
-
-            if send_payload is not None:
-                send_result = _unwrap_result(send_payload)
-                send_status = (
-                    str(send_result.get("status") or send_payload.get("status") or "")
-                    .strip()
-                    .lower()
-                )
-                request_id = _extract_request_id(send_payload)
-
-                if send_status == "refused" and not request_id:
-                    send_payload = None
-                elif not request_id:
-                    # Ambiguous send without confirmed requestId: NEVER infer completion from
-                    # transcript tail or stale `idle` state, and NEVER double-launch.
-                    raise OrcaCancellationUnconfirmedError(
-                        f"Ambiguous Orca `agent send` returned no requestId "
-                        f"(status={send_status or 'unknown'}); preserving worktree."
-                    )
-                else:
-                    # Phase 2: turn has a requestId receipt; fall back ONLY on `status == "refused"`
-                    should_fallback_launch = False
-                    try:
-                        self._wait_for_request(
-                            session_ref=request.session_ref,
-                            request_id=request_id,
-                            timeout_sec=effective_timeout,
-                            start_monotonic=start,
-                            prior_entry_count=prior_entry_count,
-                            prompt_text=prompt,
-                            stop_event=stop_event,
-                        )
-                    except _OrcaSessionUnavailableError as exc:
-                        if exc.code == "refused":
-                            should_fallback_launch = True
-                        else:
-                            raise OrcaCancellationUnconfirmedError(str(exc)) from exc
-                    except OrcaCLIError as exc:
-                        raise OrcaCancellationUnconfirmedError(
-                            f"Orca `agent wait` failed for accepted turn {request_id} on "
-                            f"{request.session_ref}: {exc}; preserving worktree."
-                        ) from exc
-
-                    if not should_fallback_launch:
-                        try:
-                            read_payload = self.client.agent_read(
-                                request.session_ref, limit=_ORCA_AGENT_READ_LIMIT
-                            )
-                        except OrcaCLIError as exc:
-                            # Turn already confirmed complete -> NEVER fall back to agent_launch
-                            raise RunnerExecutionError(
-                                f"Orca `agent read` failed after accepted turn on "
-                                f"{request.session_ref}: {exc}"
-                            ) from exc
-
-                        text = _extract_agent_read_text(
-                            read_payload,
-                            prior_entry_count=prior_entry_count,
-                            request_id=request_id,
-                            turn_confirmed=True,
-                            prompt_text=prompt,
-                        )
-                        elapsed_ms = int((self._monotonic() - start) * 1000)
-                        summary_line = (
-                            text.splitlines()[0][:160] if text else "Orca coding completed"
-                        )
-                        return CodingResult(
-                            summary=summary_line,
-                            output_log=text,
-                            duration_ms=elapsed_ms,
-                            session_ref=request.session_ref,
-                        )
+            continued = self._try_continue_session(
+                session_ref=request.session_ref,
+                prompt=prompt,
+                timeout_sec=effective_timeout,
+                start_monotonic=start,
+                stop_event=stop_event,
+            )
+            if continued is not None:
+                return continued
 
         session_ref, text, elapsed_ms = self._launch_and_collect(
             agent=self.orca_config.coding_agent,
@@ -2592,19 +2220,10 @@ class OrcaAgentRunner:
             start_monotonic=start,
             stop_event=stop_event,
         )
-        summary_line = text.splitlines()[0][:160] if text else "Orca coding completed"
-        return CodingResult(
-            summary=summary_line,
-            output_log=text,
-            duration_ms=elapsed_ms,
-            session_ref=session_ref,
-        )
+        return self._build_coding_result(session_ref, text, elapsed_ms)
 
     def run_review(
-        self,
-        request: ReviewRequest,
-        *,
-        stop_event: threading.Event | None = None,
+        self, request: ReviewRequest, *, stop_event: threading.Event | None = None
     ) -> ReviewResult:
         """Orca ADE is strictly Coding/Auto-Fix only; Independent Review always runs headless."""
         _ = (request, stop_event)

@@ -7,10 +7,8 @@ import os
 import re
 import secrets
 import shutil
-import subprocess
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -19,8 +17,14 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise.config import RunnerKind, WorkspaceContext, state_dir_path
-from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
+from forgecruise._safe_files import (
+    replace_checked,
+)
+from forgecruise._safe_files import (
+    validate_state_file_target as _validate_state_file_target,
+)
+from forgecruise.config import WorkspaceContext, state_dir_path
+from forgecruise.detect import RunnerCapabilities
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
     Lesson,
@@ -37,28 +41,17 @@ from forgecruise.ops.harness_brief import HarnessEvaluationBrief
 from forgecruise.projections import parse_iso_utc, redact_text
 from forgecruise.runners._protocol import (
     DEFAULT_REVIEW_TIMEOUT_SEC,
+    RunnerAvailabilityError,
     RunnerExecutionError,
     RunnerTimeoutError,
     SubprocessFn,
     _export_runner_json_schema,
     extract_final_json_object,
-    format_timeout_partial_output,
-    invocation_error,
 )
-from forgecruise.runners.antigravity import (
-    AGY_EXTRA_ENV_KEYS,
-    _encode_stream_json_prompt,
-    _extract_agy_envelope,
-    _is_agy_print_timeout,
-)
-from forgecruise.runners.codex import CODEX_EXTRA_ENV_KEYS, _extract_codex_text
-from forgecruise.scheduler import ProcessFileLock, _validate_state_file_target
+from forgecruise.runners.antigravity import AntigravityRunner
+from forgecruise.runners.codex import CodexRunner, _extract_codex_text
+from forgecruise.scheduler import ProcessFileLock
 from forgecruise.specs import FilesystemSpecStore, SpecValidationError, slugify
-from forgecruise.workspace import (
-    build_sanitized_env,
-    combine_stop_events,
-    run_subprocess_bounded,
-)
 
 DEFAULT_EVAL_INTERVAL_SEC = 3600.0
 DEFAULT_MIN_MERGES_FOR_EVAL = 1
@@ -222,7 +215,7 @@ def build_evaluator_prompt(brief: HarnessEvaluationBrief) -> str:
 
 
 class SubprocessHarnessEvaluator:
-    """Headless stdin subprocess evaluator running in an isolated read-only temp cwd (0 Lessons)."""
+    """Headless stdin subprocess evaluator delegating to core Codex/Antigravity runners."""
 
     def __init__(
         self,
@@ -246,39 +239,47 @@ class SubprocessHarnessEvaluator:
         self.timeout_sec = timeout_sec
         self._runner_fn = runner_fn
         self._stop_event = stop_event
-        if capabilities is not None:
-            if capabilities.runner.strip().lower() != self.runner_kind:
-                raise ValueError(
-                    f"Expected {self.runner_kind} RunnerCapabilities, got {capabilities.runner!r}"
-                )
-            self._capabilities: RunnerCapabilities | None = capabilities.model_copy(deep=True)
-        else:
-            self._capabilities = None
+        self._capabilities: RunnerCapabilities | None = (
+            capabilities.model_copy(deep=True) if capabilities is not None else None
+        )
         self._probe_capabilities_fn = probe_capabilities_fn
         self.last_cwd: Path | None = None
 
+        self._codex_runner: CodexRunner | None = None
+        self._agy_runner: AntigravityRunner | None = None
+        if runner_kind == "codex":
+            self._codex_runner = CodexRunner(
+                codex_bin=chosen,
+                model=self.model,
+                effort=self.effort,
+                timeout_sec=timeout_sec,
+                runner_fn=runner_fn,
+                stop_event=stop_event,
+                capabilities=capabilities,
+            )
+            self.binary = self._codex_runner.codex_bin
+        else:
+            self._agy_runner = AntigravityRunner(
+                agy_bin=chosen,
+                model=self.model,
+                effort=self.effort,
+                timeout_sec=timeout_sec,
+                runner_fn=runner_fn,
+                stop_event=stop_event,
+                capabilities=capabilities,
+            )
+            self.binary = self._agy_runner.agy_bin
+
     def probe_capabilities(self, *, bypass_cache: bool = False) -> RunnerCapabilities:
-        """Return probed `RunnerCapabilities` for this evaluator's Codex CLI binary."""
+        """Return probed `RunnerCapabilities` delegating to the underlying core runner."""
         if self._capabilities is not None and not bypass_cache:
             return self._capabilities.model_copy(deep=True)
         if self._probe_capabilities_fn is not None:
             return self._probe_capabilities_fn()
-        if self._runner_fn is not None:
-            return RunnerCapabilities(
-                runner=RunnerKind.CODEX.value,
-                binary=self.binary,
-                available=True,
-                coding_flags=["--approve-for-me", "--ephemeral"],
-                review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
-                supports_readonly_review=True,
-                requires_explicit_consent=False,
-                error=None,
-            )
-        return probe_runner_capabilities(
-            RunnerKind.CODEX,
-            binary=self.binary,
-            bypass_cache=bypass_cache,
-        )
+        if self._codex_runner is not None:
+            return self._codex_runner.probe_capabilities(bypass_cache=bypass_cache)
+        assert self._agy_runner is not None
+        return self._agy_runner.probe_capabilities(bypass_cache=bypass_cache)
 
     def _codex_review_flags(self) -> list[str]:
         caps = self.probe_capabilities()
@@ -291,64 +292,6 @@ class SubprocessHarnessEvaluator:
                 f"Codex read-only evaluation unavailable for {self.binary!r}: {detail}"
             )
         return list(caps.review_flags)
-
-    def _run_process(
-        self,
-        argv: list[str],
-        *,
-        stdin_payload: str,
-        cwd: Path,
-        env: dict[str, str],
-        timeout_sec: int,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[int, str, str, int]:
-        effective_stop = combine_stop_events(self._stop_event, stop_event)
-        if self._runner_fn is not None:
-            if effective_stop is not None and effective_stop.is_set():
-                raise RunnerExecutionError(f"{self.runner_kind} evaluator cancelled by stop_event")
-            start = time.monotonic()
-            try:
-                proc = self._runner_fn(
-                    argv,
-                    cwd=cwd,
-                    env=env,
-                    input=stdin_payload,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                elapsed_ms = int((time.monotonic() - start) * 1000)
-                partial = format_timeout_partial_output(exc.stdout, exc.stderr)
-                raise RunnerTimeoutError(
-                    f"{self.runner_kind} evaluator timed out after {timeout_sec}s",
-                    timeout_sec=timeout_sec,
-                    elapsed_ms=elapsed_ms,
-                    partial_output=partial,
-                ) from exc
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
-
-        bounded = run_subprocess_bounded(
-            argv,
-            cwd=cwd,
-            env=env,
-            timeout_sec=timeout_sec,
-            stop_event=effective_stop,
-            stdin_text=stdin_payload,
-        )
-        if bounded.timed_out:
-            partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
-            raise RunnerTimeoutError(
-                f"{self.runner_kind} evaluator timed out after {timeout_sec}s",
-                timeout_sec=timeout_sec,
-                elapsed_ms=bounded.duration_ms,
-                partial_output=partial,
-            )
-        if bounded.cancelled:
-            raise RunnerExecutionError(f"{self.runner_kind} evaluator cancelled by stop_event")
-        return bounded.returncode, bounded.stdout, bounded.stderr, bounded.duration_ms
 
     def evaluate(
         self,
@@ -370,7 +313,7 @@ class SubprocessHarnessEvaluator:
             os.chmod(ro_cwd, 0o555)
             self.last_cwd = ro_cwd
             try:
-                if self.runner_kind == "codex":
+                if self._codex_runner is not None:
                     review_flags = self._codex_review_flags()
                     schema_path = tmp_root / "decision_schema.json"
                     schema_path.write_text(schema_json, encoding="utf-8")
@@ -382,27 +325,17 @@ class SubprocessHarnessEvaluator:
                         *review_flags,
                         "--output-schema",
                         str(schema_path),
+                        *self._codex_runner._model_effort_flags(model=None, effort=None),
+                        "--",
+                        "-",
                     ]
-                    if self.model:
-                        argv.extend(["-m", self.model])
-                    if self.effort is not None:
-                        argv.extend(["-c", f"model_reasoning_effort={self.effort.value}"])
-                    argv.extend(["--", "-"])
-
-                    env = build_sanitized_env(extra_allow=set(CODEX_EXTRA_ENV_KEYS))
-                    returncode, stdout, stderr, _elapsed = self._run_process(
+                    stdout, _elapsed = self._codex_runner._invoke(
                         argv,
-                        stdin_payload=prompt,
+                        prompt=prompt,
                         cwd=ro_cwd,
-                        env=env,
                         timeout_sec=self.timeout_sec,
                         stop_event=stop_event,
                     )
-                    if returncode != 0:
-                        detail = redact_text(
-                            stderr.strip() or stdout.strip() or f"exit {returncode}"
-                        )
-                        raise invocation_error(f"codex evaluator failed: {detail}")
                     text = _extract_codex_text(stdout, final_only=True)
                     parsed = extract_final_json_object(
                         text,
@@ -410,59 +343,20 @@ class SubprocessHarnessEvaluator:
                         error_label="valid EvaluationDecision JSON",
                     )
                 else:
+                    assert self._agy_runner is not None
                     argv = [
-                        self.binary,
-                        "--input-format",
-                        "stream-json",
-                        "--output-format",
-                        "stream-json",
-                        "--disable-slash-commands",
-                        "--print-timeout",
-                        f"{self.timeout_sec}s",
+                        *self._agy_runner._base_flags(timeout_sec=self.timeout_sec),
+                        "--sandbox",
+                        "--json-schema",
+                        schema_json,
                     ]
-                    if self.model:
-                        argv.extend(["--model", self.model])
-                    if self.effort is not None:
-                        argv.extend(["--effort", self.effort.value])
-                    argv.extend(["--sandbox", "--json-schema", schema_json])
-
-                    env = build_sanitized_env(extra_allow=set(AGY_EXTRA_ENV_KEYS))
-                    returncode, stdout, stderr, elapsed = self._run_process(
+                    envelope, stdout, _elapsed = self._agy_runner._invoke(
                         argv,
-                        stdin_payload=_encode_stream_json_prompt(prompt),
+                        prompt=prompt,
                         cwd=ro_cwd,
-                        env=env,
-                        timeout_sec=self.timeout_sec + 30,
+                        timeout_sec=self.timeout_sec,
                         stop_event=stop_event,
                     )
-                    envelope = _extract_agy_envelope(stdout)
-                    if returncode != 0:
-                        err_msg = (
-                            str(envelope.get("error") or "")
-                            if envelope and isinstance(envelope.get("error"), str)
-                            else ""
-                        )
-                        detail = redact_text(
-                            err_msg or stderr.strip() or stdout.strip() or f"exit {returncode}"
-                        )
-                        if _is_agy_print_timeout(detail, envelope):
-                            raise RunnerTimeoutError(
-                                f"agy evaluator timed out: {detail}",
-                                timeout_sec=self.timeout_sec,
-                                elapsed_ms=elapsed,
-                                partial_output=format_timeout_partial_output(stdout, stderr),
-                            )
-                        raise invocation_error(f"agy evaluator failed: {detail}")
-                    if envelope is None:
-                        detail = redact_text(stderr.strip() or stdout.strip() or "no result event")
-                        raise RunnerExecutionError(
-                            f"agy evaluator exited without a terminal result event: {detail}"
-                        )
-                    status_val = str(envelope.get("status") or "").strip().upper()
-                    if status_val and status_val != "SUCCESS":
-                        detail = redact_text(str(envelope.get("error") or status_val))
-                        raise invocation_error(f"agy evaluator returned {status_val}: {detail}")
-
                     structured = envelope.get("structured_output")
                     if isinstance(structured, dict):
                         parsed = structured
@@ -473,6 +367,8 @@ class SubprocessHarnessEvaluator:
                             expected_key="summary",
                             error_label="valid EvaluationDecision JSON",
                         )
+            except RunnerExecutionError as exc:
+                raise _redact_runner_error(exc) from None
             finally:
                 with suppress(OSError):
                     os.chmod(ro_cwd, 0o700)
@@ -481,8 +377,24 @@ class SubprocessHarnessEvaluator:
             return EvaluationDecision.model_validate(parsed)
         except ValidationError as exc:
             raise RunnerExecutionError(
-                f"Evaluator output failed EvaluationDecision schema validation: {exc}"
-            ) from exc
+                f"Evaluator output failed EvaluationDecision schema validation: "
+                f"{redact_text(str(exc))}"
+            ) from None
+
+
+def _redact_runner_error(exc: RunnerExecutionError) -> RunnerExecutionError:
+    """Return a copy of `exc` with secret-bearing message and partial output redacted."""
+    msg = redact_text(str(exc))
+    if isinstance(exc, RunnerTimeoutError):
+        return RunnerTimeoutError(
+            msg,
+            timeout_sec=exc.timeout_sec,
+            elapsed_ms=exc.elapsed_ms,
+            partial_output=redact_text(exc.partial_output),
+        )
+    if isinstance(exc, RunnerAvailabilityError):
+        return type(exc)(msg, reason_code=exc.reason_code)
+    return type(exc)(msg)
 
 
 def _normalize_dedupe_key(text: str) -> str:
@@ -645,27 +557,7 @@ def _atomic_write_markdown_report(
         raise ValueError(f"Refusing to write evaluation report into symlink directory: {safe_dir}")
     safe_dir.mkdir(parents=True, exist_ok=True)
     target = _validate_state_file_target(safe_dir / filename, state_dir=safe_dir)
-
-    encoded = content.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if target.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink report file: {target}")
-        os.replace(tmp_path, target)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
+    replace_checked(target.parent, Path(target.name), content.encode("utf-8"), fsync=True)
     return target
 
 
@@ -823,6 +715,11 @@ def evaluate_and_materialize_proposals(
     planned_lessons: list[str] = []
     planned_specs: list[str] = []
 
+    def _reject(proposal_type: Literal["lesson", "spec"], title: str, reason: str) -> None:
+        rejected.append(
+            RejectedProposal(proposal_type=proposal_type, title=redact_text(title), reason=reason)
+        )
+
     if auto_propose:
         # 1. Lessons FIRST (prioritized before Specs; NEVER overwrite active Lessons).
         lesson_store = FilesystemLessonStore(ctx.lessons_dir)
@@ -838,24 +735,14 @@ def evaluate_and_materialize_proposals(
 
             for proposal in decision.lesson_proposals:
                 if accepted_count >= lesson_cap:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="lesson",
-                            title=redact_text(proposal.title),
-                            reason=f"Exceeded max_new_lessons_per_eval ({lesson_cap})",
-                        )
+                    _reject(
+                        "lesson",
+                        proposal.title,
+                        f"Exceeded max_new_lessons_per_eval ({lesson_cap})",
                     )
                     continue
-
-                dup_reason = _is_duplicate_lesson(proposal, seen_lessons)
-                if dup_reason is not None:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="lesson",
-                            title=redact_text(proposal.title),
-                            reason=dup_reason,
-                        )
-                    )
+                if (dup_reason := _is_duplicate_lesson(proposal, seen_lessons)) is not None:
+                    _reject("lesson", proposal.title, dup_reason)
                     continue
 
                 guidance_text = redact_text(proposal.guidance)
@@ -866,35 +753,15 @@ def evaluate_and_materialize_proposals(
                         f"archive {stale_ref} manually if superseded.] {guidance_text}"
                     )
 
-                if dry_run:
-                    planned_lessons.append(redact_text(proposal.title))
-                    placeholder_id = f"LES-{len(seen_lessons) + 1:03d}"
-                    seen_lessons.append(
-                        Lesson(
-                            id=placeholder_id,
-                            title=redact_text(proposal.title),
-                            status=LessonStatus.CANDIDATE,
-                            applies_to_kinds=list(proposal.applies_to_kinds),
-                            path_globs=list(proposal.path_globs),
-                            cue=redact_text(proposal.cue),
-                            guidance=guidance_text,
-                            counterexample=redact_text(proposal.counterexample),
-                            source_run_id=proposal.source_run_id,
-                            created_at=utc_now_iso(),
-                        )
-                    )
-                    accepted_count += 1
-                    continue
-
-                new_id = lesson_store.next_lesson_id()
-                dest_yaml = ctx.lessons_dir / f"{new_id}.yaml"
-                if new_id in active_lesson_ids or os.path.lexists(dest_yaml):
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="lesson",
-                            title=redact_text(proposal.title),
-                            reason=f"Refused to overwrite existing lesson {new_id}",
-                        )
+                new_id = (
+                    f"LES-{len(seen_lessons) + 1:03d}" if dry_run else lesson_store.next_lesson_id()
+                )
+                if not dry_run and (
+                    new_id in active_lesson_ids
+                    or os.path.lexists(ctx.lessons_dir / f"{new_id}.yaml")
+                ):
+                    _reject(
+                        "lesson", proposal.title, f"Refused to overwrite existing lesson {new_id}"
                     )
                     continue
 
@@ -910,9 +777,13 @@ def evaluate_and_materialize_proposals(
                     source_run_id=proposal.source_run_id,
                     created_at=utc_now_iso(),
                 )
-                saved_lesson = lesson_store.save_lesson(lesson)
-                created_lesson_ids.append(saved_lesson.id)
-                seen_lessons.append(saved_lesson)
+                if dry_run:
+                    planned_lessons.append(redact_text(proposal.title))
+                    seen_lessons.append(lesson)
+                else:
+                    saved_lesson = lesson_store.save_lesson(lesson)
+                    created_lesson_ids.append(saved_lesson.id)
+                    seen_lessons.append(saved_lesson)
                 accepted_count += 1
 
         if dry_run:
@@ -946,16 +817,12 @@ def evaluate_and_materialize_proposals(
 
             for proposal in decision.spec_proposals:
                 if accepted_count >= remaining_quota:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=(
-                                f"Quota clamped under lock "
-                                f"(pending={current_pending}, max_pending={max_pending_proposals}, "
-                                f"max_per_eval={max_new_specs_per_eval})"
-                            ),
-                        )
+                    _reject(
+                        "spec",
+                        proposal.title,
+                        f"Quota clamped under lock (pending={current_pending}, "
+                        f"max_pending={max_pending_proposals}, "
+                        f"max_per_eval={max_new_specs_per_eval})",
                     )
                     continue
 
@@ -969,26 +836,19 @@ def evaluate_and_materialize_proposals(
                         default_target_branch=default_target_branch,
                     )
                 except (SpecValidationError, ValueError) as exc:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=f"Invalid Spec proposal fields: {redact_text(str(exc))}",
-                        )
+                    _reject(
+                        "spec",
+                        proposal.title,
+                        f"Invalid Spec proposal fields: {redact_text(str(exc))}",
                     )
                     continue
 
-                dup_reason = _is_duplicate_spec(
-                    proposal, clean_slug, narrow_paths, batch_active_specs
-                )
-                if dup_reason is not None:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=dup_reason,
-                        )
+                if (
+                    dup_reason := _is_duplicate_spec(
+                        proposal, clean_slug, narrow_paths, batch_active_specs
                     )
+                ) is not None:
+                    _reject("spec", proposal.title, dup_reason)
                     continue
 
                 candidate_id = _next_batch_spec_id(spec_store, proposal.kind, occupied_ids)
@@ -1010,76 +870,58 @@ def evaluate_and_materialize_proposals(
                         archived=False,
                     )
                 except ValidationError as exc:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=f"SpecContract validation failed: {redact_text(str(exc))}",
-                        )
+                    _reject(
+                        "spec",
+                        proposal.title,
+                        f"SpecContract validation failed: {redact_text(str(exc))}",
                     )
                     continue
 
                 # Validate dependency graph INCLUDING archived specs BEFORE touching disk.
-                graph_errors = spec_store.validate_dependency_graph(
+                if graph_errors := spec_store.validate_dependency_graph(
                     specs=[*batch_all_specs, candidate]
-                )
-                if graph_errors:
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=(
-                                "Pre-save dependency graph validation failed: "
-                                + redact_text("; ".join(graph_errors))
-                            ),
-                        )
+                ):
+                    _reject(
+                        "spec",
+                        proposal.title,
+                        "Pre-save dependency graph validation failed: "
+                        + redact_text("; ".join(graph_errors)),
                     )
                     continue
 
                 if dry_run:
                     planned_specs.append(f"{candidate.id}: {candidate.title}")
-                    batch_all_specs.append(candidate)
-                    batch_active_specs.append(candidate)
-                    occupied_ids.add(candidate.id)
-                    accepted_count += 1
-                    continue
-
-                dest_file = spec_store._canonical_spec_file_for(candidate)
-                if os.path.lexists(dest_file):
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=f"Refused to overwrite existing spec file {dest_file.name}",
+                    saved = candidate
+                else:
+                    dest_file = spec_store._canonical_spec_file_for(candidate)
+                    if os.path.lexists(dest_file):
+                        _reject(
+                            "spec",
+                            proposal.title,
+                            f"Refused to overwrite existing spec file {dest_file.name}",
                         )
-                    )
-                    continue
-
-                created_dir = not dest_file.parent.exists()
-                wrote_file = False
-                try:
-                    saved = spec_store.save_spec(candidate)
-                    wrote_file = True
-                    # Post-save integrity confirmation (cleanup exact owned file if it fails).
-                    post_issues = spec_store.check_spec(saved.id)
-                    if post_issues:
-                        raise SpecValidationError("; ".join(post_issues))
-                except Exception as exc:
-                    if wrote_file or dest_file.is_file():
-                        _cleanup_created_spec_file(dest_file, created_dir=created_dir)
-                    elif created_dir:
-                        with suppress(OSError):
-                            dest_file.parent.rmdir()
-                    rejected.append(
-                        RejectedProposal(
-                            proposal_type="spec",
-                            title=redact_text(proposal.title),
-                            reason=f"Spec persistence failed: {redact_text(str(exc))}",
+                        continue
+                    created_dir = not dest_file.parent.exists()
+                    wrote_file = False
+                    try:
+                        saved = spec_store.save_spec(candidate)
+                        wrote_file = True
+                        if post_issues := spec_store.check_spec(saved.id):
+                            raise SpecValidationError("; ".join(post_issues))
+                    except Exception as exc:
+                        if wrote_file or dest_file.is_file():
+                            _cleanup_created_spec_file(dest_file, created_dir=created_dir)
+                        elif created_dir:
+                            with suppress(OSError):
+                                dest_file.parent.rmdir()
+                        _reject(
+                            "spec",
+                            proposal.title,
+                            f"Spec persistence failed: {redact_text(str(exc))}",
                         )
-                    )
-                    continue
+                        continue
+                    created_spec_ids.append(saved.id)
 
-                created_spec_ids.append(saved.id)
                 batch_all_specs.append(saved)
                 batch_active_specs.append(saved)
                 occupied_ids.add(saved.id)

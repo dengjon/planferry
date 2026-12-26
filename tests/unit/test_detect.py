@@ -423,6 +423,33 @@ def test_probe_codex_fails_closed_when_readonly_review_sandbox_unavailable(tmp_p
     assert "read-only" in caps.error.lower()
 
 
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("codex-cli 0.112.0", ["--full-auto"]),
+        ("codex-cli 0.178.0", ["--approve-for-me"]),
+        ("codex-cli unknown", []),
+    ],
+)
+def test_probe_version_selects_coding_profile_and_prose_cannot_enable_review(
+    tmp_path: Path, version: str, expected: list[str]
+) -> None:
+    binary = _make_fake_cli(
+        tmp_path / "codex",
+        version_output=version,
+        help_args=["exec", "--help"],
+        help_output=(
+            "--approve-for-me\n--full-auto\n--sandbox <MODE> [possible values: workspace-write]\n"
+            "--verbose   Print read-only diagnostics even with --ephemeral\n"
+        ),
+    )
+    caps = probe_runner_capabilities("codex", binary=str(binary))
+    assert caps.coding_flags == expected
+    assert caps.available == bool(expected)
+    assert not caps.supports_readonly_review
+    assert caps.review_flags == []
+
+
 def test_probe_codex_bounded_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hanging_codex = _make_executable_script(
         tmp_path / "codex-hang",
@@ -471,6 +498,19 @@ def test_probe_antigravity_always_requires_explicit_consent(tmp_path: Path) -> N
     assert missing_caps.available is False
     assert missing_caps.requires_explicit_consent is True
     assert missing_caps.error is not None
+
+
+def test_probe_unsupported_antigravity_version_cannot_opt_in_via_help(tmp_path: Path) -> None:
+    binary = _make_fake_cli(
+        tmp_path / "agy",
+        version_output="2.0.0",
+        help_args=["--help"],
+        help_output="--dangerously-skip-permissions --sandbox",
+    )
+    caps = probe_runner_capabilities("agy", binary=str(binary))
+    assert caps.requires_explicit_consent
+    assert not caps.available and not caps.supports_readonly_review
+    assert caps.error and "version" in caps.error
 
 
 def test_probe_mock_available_only_when_explicitly_requested() -> None:
@@ -960,7 +1000,103 @@ def test_verify_discovery_multi_language_lockfile_and_monorepo_ambiguity(
 # ---------------------------------------------------------------------------
 
 
-def test_python_import_shadowing_detects_src_pth_pep660_and_egg_link(tmp_path: Path) -> None:
+def test_src_layout_continues_after_denied_package_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src"
+    locked, module = src / "locked", src / "module.py"
+    locked.mkdir(parents=True)
+    module.touch()
+    iterdir, is_file = Path.iterdir, Path.is_file
+
+    def check_file(path: Path) -> bool:
+        if path == locked / "__init__.py":
+            raise PermissionError(path)
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_file)
+    monkeypatch.setattr(
+        Path, "iterdir", lambda p: iter([locked, module]) if p == src else iterdir(p)
+    )
+    assert detect._has_python_src_layout(tmp_path)
+
+
+def test_import_path_detects_main_source_but_excludes_nested_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "task"
+    (wt / "src").mkdir(parents=True)
+    (repo / "src").mkdir()
+    alias = tmp_path / "source"
+    alias.symlink_to(repo / "src")
+    monkeypatch.syspath_prepend(str(wt / "src"))
+    assert check_python_import_shadowing(repo, wt) == []
+    monkeypatch.syspath_prepend(str(alias))
+    warnings = check_python_import_shadowing(repo, wt)
+    assert any("shadow worktree imports" in w and str(repo / "src") in w for w in warnings)
+
+
+@pytest.mark.parametrize("local", [True, False], ids=["worktree", "external"])
+def test_editable_hook_outside_main_sources_is_safe(tmp_path: Path, local: bool) -> None:
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "task"
+    wt.mkdir(parents=True)
+    target = wt if local else tmp_path / "other"
+    target.mkdir(exist_ok=True)
+    site = (wt if local else repo) / ".venv" / "lib" / "python3.12" / "site-packages"
+    dist = site / "demo_pkg-1.0.dist-info"
+    dist.mkdir(parents=True)
+    name = "demo_pkg" if local else "Demo.Pkg"
+    (site / f"__editable__.{name}-1.0.pth").write_text("import __editable___demo_pkg_1_0_finder\n")
+    (dist / "direct_url.json").write_text(
+        json.dumps({"dir_info": {"editable": True}, "url": target.as_uri()})
+    )
+
+    assert check_python_import_shadowing(repo, wt) == []
+
+
+def test_only_matching_editable_metadata_resolves_an_opaque_hook(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    site = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    for name, metadata in (
+        ("other", json.dumps({"dir_info": {"editable": True}, "url": wt.as_uri()})),
+        ("wheel", json.dumps({"dir_info": {"editable": False}, "url": repo.as_uri()})),
+        ("demo", "{"),
+    ):
+        dist = site / f"{name}-1.0.dist-info"
+        dist.mkdir(parents=True)
+        (dist / "direct_url.json").write_text(metadata)
+    (site / "__editable__.demo-1.0.pth").write_text("import __editable___demo_1_0_finder\n")
+
+    warnings = check_python_import_shadowing(repo, wt)
+    assert len(warnings) == 1
+    assert "__editable__.demo-1.0.pth" in warnings[0]
+    assert "shadow worktree imports" in warnings[0]
+
+
+@pytest.mark.parametrize("hook", ["_editable_impl_demo", "_demo_editable_loader"])
+def test_editable_main_repo_is_blocked_regardless_of_backend(tmp_path: Path, hook: str) -> None:
+    repo = tmp_path / "main repo"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    site = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    dist = site / "demo-1.0.dist-info"
+    dist.mkdir(parents=True)
+    (site / "demo.pth").write_text(f"import {hook}\n")
+    (dist / "direct_url.json").write_text(
+        json.dumps({"dir_info": {"editable": True}, "url": repo.as_uri()})
+    )
+
+    warnings = check_python_import_shadowing(repo, wt)
+    assert any("shadow worktree imports" in w and str(repo) in w for w in warnings)
+
+
+def test_python_import_shadowing_detects_src_pth_pep660_and_egg_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "shadow-repo"
     repo.mkdir()
     (repo / "src" / "demo_pkg").mkdir(parents=True)
@@ -972,7 +1108,7 @@ def test_python_import_shadowing_detects_src_pth_pep660_and_egg_link(tmp_path: P
     # Direct .pth pointing back to repo/src
     (sp / "demo_direct.pth").write_text(f"{repo / 'src'}\n", encoding="utf-8")
 
-    # PEP 660 editable finder module + .pth import hook (parsed statically, never executed)
+    # PEP 660 editable hook: detection must neither read nor execute the finder.
     sentinel = tmp_path / "finder_executed.txt"
     (sp / "__editable___demo_1_0_finder.py").write_text(
         textwrap.dedent(
@@ -995,6 +1131,13 @@ def test_python_import_shadowing_detects_src_pth_pep660_and_egg_link(tmp_path: P
     worktree = tmp_path / "worktrees" / "FEAT-046"
     worktree.mkdir(parents=True)
 
+    read_text = Path.read_text
+
+    def no_finder_source(path: Path, **kwargs: str) -> str:
+        assert path.name != "__editable___demo_1_0_finder.py"
+        return read_text(path, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", no_finder_source)
     warnings = check_python_import_shadowing(repo, worktree_path=worktree)
     assert not sentinel.exists(), "PEP 660 finder module must be parsed statically, never executed"
     assert any("src/" in w for w in warnings)
