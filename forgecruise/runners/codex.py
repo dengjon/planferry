@@ -38,22 +38,27 @@ from forgecruise.runners._protocol import (
     ModelUnavailableError,
     RunnerAvailabilityError,
     RunnerExecutionError,
+    RunnerPolicyRefusalError,
     RunnerTimeoutError,
     RunnerUnavailableError,
     SubprocessFn,
     build_coding_prompt,
     build_review_prompt,
     classify_spawn_os_error,
+    extract_provider_refusal_metadata,
+    format_runner_error_message,
     format_timeout_partial_output,
     invocation_error,
     is_deterministic_runner_failure,
     is_executable_missing_or_unexecutable,
+    is_raw_json_stream,
     parse_ledger_audit_json,
     parse_ledger_audit_result,
     parse_review_json,
     parse_review_verdict,
     parse_skeptic_verdict_result,
     parse_skeptic_verdicts_json,
+    parse_validated_provider_error_object,
     review_json_schema_for_mode,
     truncate_utf8_bytes,
     verdicts_from_structured,
@@ -103,7 +108,10 @@ _ASSISTANT_ITEM_TYPES: frozenset[str] = frozenset(
 )
 _NON_ASSISTANT_ROLES: frozenset[str] = frozenset({"user", "system", "developer", "tool"})
 _NON_TEXT_BLOCK_TYPES: frozenset[str] = frozenset(
-    {"reasoning", "thinking", "tool_use", "tool_call", "tool_result"}
+    {"reasoning", "thinking", "tool_use", "tool_call", "tool_result", "refusal"}
+)
+_TURN_COMPLETED_OK_STATUSES: frozenset[str] = frozenset(
+    {"", "completed", "complete", "succeeded", "success", "ok"}
 )
 
 
@@ -123,13 +131,43 @@ def _extract_content_blocks(content: Any) -> str:
     return "\n".join(parts).strip()
 
 
+def _extract_item_refusal(obj: dict[str, Any]) -> str | None:
+    """Return explicit refusal detail from an assistant refusal item or content block."""
+    obj_type = str(obj.get("type") or "").strip().lower()
+    if obj_type == "refusal":
+        for key in ("refusal", "text", "message"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return "policy refusal"
+    raw_refusal = obj.get("refusal")
+    if isinstance(raw_refusal, str) and raw_refusal.strip():
+        return raw_refusal.strip()
+    content = obj.get("content")
+    if isinstance(content, list):
+        refusal_parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "").strip().lower()
+            if btype == "refusal":
+                text = block.get("refusal") or block.get("text") or block.get("message")
+                if isinstance(text, str) and text.strip():
+                    refusal_parts.append(text.strip())
+                else:
+                    refusal_parts.append("policy refusal")
+        if refusal_parts:
+            return "\n".join(refusal_parts)
+    return None
+
+
 def _extract_codex_event_error(event: dict[str, Any]) -> tuple[str | None, str]:
     """Extract `(error_code, message)` from a Codex JSONL failure/error event."""
     err = event.get("error")
     err_code: str | None = None
     err_msg: str | None = None
     if isinstance(err, dict):
-        raw_code = err.get("code") or err.get("type")
+        raw_code = err.get("code") or err.get("type") or err.get("reason")
         if isinstance(raw_code, str) and raw_code.strip():
             err_code = raw_code.strip()
         msg = err.get("message")
@@ -138,7 +176,7 @@ def _extract_codex_event_error(event: dict[str, Any]) -> tuple[str | None, str]:
     elif isinstance(err, str) and err.strip():
         err_msg = err.strip()
     if err_code is None:
-        raw_code = event.get("code")
+        raw_code = event.get("error_code") or event.get("code") or event.get("reason")
         if isinstance(raw_code, str) and raw_code.strip():
             err_code = raw_code.strip()
     if err_msg is None:
@@ -146,24 +184,62 @@ def _extract_codex_event_error(event: dict[str, Any]) -> tuple[str | None, str]:
         if isinstance(msg, str) and msg.strip():
             err_msg = msg.strip()
     if err_msg is None:
-        err_msg = json.dumps(event, ensure_ascii=False)
+        status_val = str(event.get("status") or "").strip()
+        err_msg = err_code or status_val or str(event.get("type") or "codex error")
     return err_code, err_msg
+
+
+def _extract_codex_event_error_detail(event: dict[str, Any]) -> tuple[str | None, str, bool]:
+    """Return `(error_code, formatted_detail, is_policy_refusal)` for a Codex error event."""
+    refusal = extract_provider_refusal_metadata(event, allow_error_fields=True)
+    if refusal is not None:
+        ref_code, ref_msg = refusal
+        return ref_code, ref_msg, True
+    err_code, err_msg = _extract_codex_event_error(event)
+    formatted = (
+        f"[{err_code}] {err_msg}"
+        if (err_code and err_code.lower() not in err_msg.lower())
+        else err_msg
+    )
+    return err_code, formatted, False
 
 
 def _format_codex_event_error(event: dict[str, Any]) -> str:
     """Extract a readable diagnostic message preserving structured error codes when present."""
-    err_code, err_msg = _extract_codex_event_error(event)
-    if err_code and err_code.lower() not in err_msg.lower():
-        return f"[{err_code}] {err_msg}"
-    return err_msg
+    _err_code, formatted, _is_refusal = _extract_codex_event_error_detail(event)
+    return formatted
 
 
-def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str] | None:
-    """Scan `codex exec --json` stdout for terminal `turn.failed` or unresolved `error` events.
+def _check_turn_completed_metadata(event: dict[str, Any]) -> tuple[str | None, str, bool] | None:
+    """Check a `turn.completed` event for explicit refusal or failure status/error metadata."""
+    refusal = extract_provider_refusal_metadata(event, allow_error_fields=True)
+    if refusal is not None:
+        ref_code, ref_msg = refusal
+        return ref_code, ref_msg, True
+    raw_err = event.get("error")
+    status_val = str(event.get("status") or "").strip().lower()
+    if raw_err is not None and raw_err != "" and raw_err != {}:
+        return _extract_codex_event_error_detail(event)
+    if status_val not in _TURN_COMPLETED_OK_STATUSES:
+        err_code, err_msg = _extract_codex_event_error(event)
+        detail = err_msg if err_msg else f"turn.completed status={status_val}"
+        formatted = (
+            f"[{err_code}] {detail}"
+            if (err_code and err_code.lower() not in detail.lower())
+            else detail
+        )
+        return err_code, formatted, False
+    return None
 
-    Recovered `error` events followed by `turn.completed` or assistant text remain non-terminal.
+
+def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str, bool] | None:
+    """Scan `codex exec --json` stdout for terminal failure, refusal, or unresolved error events.
+
+    Recovered `error` events followed by assistant text and clean `turn.completed` remain
+    non-terminal.
     """
-    pending_error: tuple[str | None, str] | None = None
+    pending_error: tuple[str | None, str, bool] | None = None
+    pending_refusal: str | None = None
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -179,12 +255,18 @@ def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str] |
         ev_role = str(event.get("role") or "").strip().lower()
 
         if ev_type == "turn.failed":
-            return _extract_codex_event_error(event)
+            return _extract_codex_event_error_detail(event)
         if ev_type == "error":
-            pending_error = _extract_codex_event_error(event)
+            pending_error = _extract_codex_event_error_detail(event)
             continue
         if ev_type == "turn.completed":
-            pending_error = None
+            turn_err = _check_turn_completed_metadata(event)
+            if turn_err is not None:
+                return turn_err
+            if pending_error is not None:
+                return pending_error
+            if pending_refusal is not None:
+                return ("refusal", pending_refusal, True)
             continue
         if ev_type in _NON_ASSISTANT_EVENT_TYPES or ev_role in _NON_ASSISTANT_ROLES:
             continue
@@ -194,17 +276,31 @@ def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str] |
             item_type = str(item.get("type") or "").strip().lower()
             item_role = str(item.get("role") or "").strip().lower()
             if item_type == "error":
-                pending_error = _extract_codex_event_error(item)
+                pending_error = _extract_codex_event_error_detail(item)
                 continue
+            if item_type == "refusal" or (
+                item_type in _ASSISTANT_ITEM_TYPES and item_role not in _NON_ASSISTANT_ROLES
+            ):
+                refusal_msg = _extract_item_refusal(item)
+                if refusal_msg is not None:
+                    pending_refusal = refusal_msg
+                    pending_error = None
+                    continue
             if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
                 continue
             if (isinstance(item.get("text"), str) and item["text"].strip()) or (
                 _extract_content_blocks(item.get("content"))
             ):
                 pending_error = None
+                pending_refusal = None
             continue
 
         if ev_type not in {"", "message", "agent_message", "assistant_message", "result"}:
+            continue
+        refusal_msg = _extract_item_refusal(event)
+        if refusal_msg is not None:
+            pending_refusal = refusal_msg
+            pending_error = None
             continue
         if (
             (isinstance(event.get("text"), str) and event["text"].strip())
@@ -212,117 +308,203 @@ def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str] |
             or _extract_content_blocks(event.get("content"))
         ):
             pending_error = None
+            pending_refusal = None
 
-    return pending_error
+    if pending_error is not None:
+        return pending_error
+    if pending_refusal is not None:
+        return ("refusal", pending_refusal, True)
+    return None
+
+
+def _raise_codex_event_error(
+    prefix: str,
+    err_detail: tuple[str | None, str, bool],
+) -> None:
+    err_code, formatted, is_refusal = err_detail
+    msg = format_runner_error_message(prefix, formatted)
+    if is_refusal:
+        raise RunnerPolicyRefusalError(msg)
+    raise invocation_error(msg, code=err_code, raw_detail=formatted)
 
 
 def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
-    """Extract assistant message text from `codex exec --json` JSONL stream.
+    """Validate ordered `codex exec --json` JSONL stream and extract assistant message text.
 
-    Ignores reasoning, tool execution, and non-assistant JSONL items. When `final_only=True`,
-    returns ONLY the final assistant message payload so earlier prose/examples cannot leak,
-    and fails closed on `turn.failed`, unresolved terminal `error` events, or truncated/
-    malformed JSONL lines after JSONL output has started.
+    Requires valid ordered terminal `turn.completed` for both coding (`final_only=False`) and
+    review/evaluator (`final_only=True`) invocations. Rejects stray non-JSON text, truncated or
+    non-object JSONL lines, `turn.failed`, unresolved `error` events, explicit refusal metadata,
+    out-of-order lifecycle events, and contradictory tails after `turn.completed`.
     """
     assistant_messages: list[str] = []
-    saw_jsonl_events = False
-    pending_error: tuple[str | None, str] | None = None
+    saw_any_event = False
+    saw_turn_started = False
+    saw_turn_activity = False
+    turn_completed = False
+    pending_error: tuple[str | None, str, bool] | None = None
+    pending_refusal: str | None = None
 
-    for raw_line in raw_stdout.splitlines():
+    for line_no, raw_line in enumerate(raw_stdout.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
+        parse_failed = False
+        event: Any = None
         try:
             event = json.loads(line)
-        except json.JSONDecodeError as exc:
-            if final_only and saw_jsonl_events:
-                raise RunnerExecutionError(
-                    f"codex exec emitted truncated or malformed JSONL line: {line[:200]}"
-                ) from exc
-            continue
+        except json.JSONDecodeError:
+            parse_failed = True
+        if parse_failed:
+            raise RunnerExecutionError(
+                f"codex exec emitted truncated or malformed JSONL line (line {line_no})"
+            )
         if not isinstance(event, dict):
-            if final_only and saw_jsonl_events:
-                raise RunnerExecutionError(
-                    f"codex exec emitted non-object JSONL line: {line[:200]}"
-                )
-            continue
+            raise RunnerExecutionError(f"codex exec emitted non-object JSONL line (line {line_no})")
 
-        saw_jsonl_events = True
         ev_type = str(event.get("type") or "").strip().lower()
         ev_role = str(event.get("role") or "").strip().lower()
 
-        if final_only:
+        if turn_completed:
             if ev_type == "turn.failed":
-                err_code, _ = _extract_codex_event_error(event)
-                raise invocation_error(
-                    f"codex exec emitted turn.failed event: {_format_codex_event_error(event)}",
-                    code=err_code,
+                _raise_codex_event_error(
+                    "codex exec emitted turn.failed event: ",
+                    _extract_codex_event_error_detail(event),
                 )
             if ev_type == "error":
-                pending_error = _extract_codex_event_error(event)
-                continue
-            if ev_type == "turn.completed":
+                _raise_codex_event_error(
+                    "codex exec terminated on error event: ",
+                    _extract_codex_event_error_detail(event),
+                )
+            if ev_type == "turn.started":
+                turn_completed = False
+                saw_turn_started = True
+                saw_turn_activity = False
                 pending_error = None
+                pending_refusal = None
                 continue
+            raise RunnerExecutionError(
+                f"codex exec emitted unexpected trailing event {ev_type or 'unknown'!r} "
+                f"after turn.completed (line {line_no})"
+            )
+
+        saw_any_event = True
+
+        if ev_type == "thread.started":
+            if saw_turn_started or saw_turn_activity:
+                raise RunnerExecutionError(
+                    f"codex exec emitted out-of-order thread.started event (line {line_no})"
+                )
+            continue
+
+        if ev_type == "turn.started":
+            if saw_turn_started or saw_turn_activity:
+                raise RunnerExecutionError(
+                    f"codex exec emitted out-of-order turn.started event (line {line_no})"
+                )
+            saw_turn_started = True
+            continue
+
+        if ev_type == "turn.failed":
+            _raise_codex_event_error(
+                "codex exec emitted turn.failed event: ",
+                _extract_codex_event_error_detail(event),
+            )
+
+        if ev_type == "error":
+            pending_error = _extract_codex_event_error_detail(event)
+            continue
+
+        if ev_type == "turn.completed":
+            turn_err = _check_turn_completed_metadata(event)
+            if turn_err is not None:
+                _raise_codex_event_error("codex exec turn.completed reported failure: ", turn_err)
+            if pending_error is not None:
+                _raise_codex_event_error("codex exec terminated on error event: ", pending_error)
+            if pending_refusal is not None:
+                raise RunnerPolicyRefusalError(
+                    format_runner_error_message("codex exec refused request: ", pending_refusal)
+                )
+            turn_completed = True
+            continue
 
         if ev_type in _NON_ASSISTANT_EVENT_TYPES or ev_role in _NON_ASSISTANT_ROLES:
+            if ev_type in {"item.started", "item.updated"}:
+                saw_turn_activity = True
             continue
 
         item = event.get("item")
         if isinstance(item, dict):
+            saw_turn_activity = True
             item_type = str(item.get("type") or "").strip().lower()
             item_role = str(item.get("role") or "").strip().lower()
-            if final_only and item_type == "error":
-                pending_error = _extract_codex_event_error(item)
+            if item_type == "error":
+                pending_error = _extract_codex_event_error_detail(item)
                 continue
+            if item_type == "refusal" or (
+                item_type in _ASSISTANT_ITEM_TYPES and item_role not in _NON_ASSISTANT_ROLES
+            ):
+                refusal_msg = _extract_item_refusal(item)
+                if refusal_msg is not None:
+                    pending_refusal = refusal_msg
+                    pending_error = None
+                    continue
             if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
                 continue
             item_text = item.get("text")
             if isinstance(item_text, str) and item_text.strip():
                 assistant_messages.append(item_text)
                 pending_error = None
+                pending_refusal = None
                 continue
             block_text = _extract_content_blocks(item.get("content"))
             if block_text:
                 assistant_messages.append(block_text)
                 pending_error = None
+                pending_refusal = None
             continue
 
         if ev_type not in {"", "message", "agent_message", "assistant_message", "result"}:
             continue
 
+        saw_turn_activity = True
+        refusal_msg = _extract_item_refusal(event)
+        if refusal_msg is not None:
+            pending_refusal = refusal_msg
+            pending_error = None
+            continue
+
         if isinstance(event.get("text"), str) and event["text"].strip():
             assistant_messages.append(event["text"])
             pending_error = None
+            pending_refusal = None
         elif isinstance(event.get("message"), str) and event["message"].strip():
             assistant_messages.append(event["message"])
             pending_error = None
+            pending_refusal = None
         else:
             block_text = _extract_content_blocks(event.get("content"))
             if block_text:
                 assistant_messages.append(block_text)
                 pending_error = None
+                pending_refusal = None
 
-    if final_only and pending_error is not None:
-        err_code, err_msg = pending_error
-        formatted = (
-            f"[{err_code}] {err_msg}"
-            if (err_code and err_code.lower() not in err_msg.lower())
-            else err_msg
+    if pending_error is not None:
+        _raise_codex_event_error("codex exec terminated on error event: ", pending_error)
+
+    if pending_refusal is not None:
+        raise RunnerPolicyRefusalError(
+            format_runner_error_message("codex exec refused request: ", pending_refusal)
         )
-        raise invocation_error(
-            f"codex exec terminated on error event: {formatted}",
-            code=err_code,
-        )
+
+    if not saw_any_event or not turn_completed:
+        raise RunnerExecutionError("codex exec exited without a terminal turn.completed event")
 
     if assistant_messages:
         if final_only:
             return assistant_messages[-1].strip()
         return "\n".join(assistant_messages).strip()
 
-    if saw_jsonl_events:
-        return ""
-    return raw_stdout.strip()
+    return ""
 
 
 class CodexRunner:
@@ -475,39 +657,72 @@ class CodexRunner:
         ):
             err_detail = stderr_clean or f"exit {returncode}"
             raise RunnerUnavailableError(
-                f"codex binary unavailable ({executable!r}): {err_detail}",
+                format_runner_error_message(
+                    f"codex binary unavailable ({executable!r}): ",
+                    err_detail,
+                ),
                 reason_code="binary_missing",
             )
 
         terminal_err = _extract_codex_terminal_failure(stdout)
         if terminal_err is not None:
-            err_code, err_msg = terminal_err
-            formatted = (
-                f"[{err_code}] {err_msg}"
-                if (err_code and err_code.lower() not in err_msg.lower())
-                else err_msg
+            err_code, formatted, is_refusal = terminal_err
+            if is_refusal:
+                raise RunnerPolicyRefusalError(
+                    format_runner_error_message("codex exec failed: ", formatted)
+                )
+            primary_err = invocation_error(
+                format_runner_error_message("codex exec failed: ", formatted),
+                code=err_code,
+                raw_detail=formatted,
             )
-            primary_err = invocation_error(f"codex exec failed: {formatted}", code=err_code)
             if (
                 type(primary_err) is RunnerExecutionError
                 and stderr_clean
+                and not is_raw_json_stream(stderr_clean)
                 and not is_deterministic_runner_failure(formatted, code=err_code)
             ):
-                stderr_err = invocation_error(f"codex exec failed: {stderr_clean}")
+                stderr_err = invocation_error(
+                    format_runner_error_message("codex exec failed: ", stderr_clean),
+                    raw_detail=stderr_clean,
+                )
                 if isinstance(stderr_err, RunnerAvailabilityError):
+                    combined_detail = format_runner_error_message(
+                        "codex exec failed: ",
+                        f"{formatted} ({stderr_clean})",
+                    )
                     if isinstance(stderr_err, ModelUnavailableError):
                         raise ModelUnavailableError(
-                            f"codex exec failed: {formatted} ({stderr_clean})",
+                            combined_detail,
                             reason_code=stderr_err.reason_code,
                         )
                     raise RunnerUnavailableError(
-                        f"codex exec failed: {formatted} ({stderr_clean})",
+                        combined_detail,
                         reason_code=stderr_err.reason_code,
                     )
             raise primary_err
 
-        detail = stderr_clean or stdout_clean or f"exit {returncode}"
-        raise invocation_error(f"codex exec failed: {detail}")
+        # Narrowly validated provider error object on stderr or stdout (e.g. JSON API error).
+        for candidate in (stderr_clean, stdout_clean):
+            validated = parse_validated_provider_error_object(candidate)
+            if validated is not None:
+                _raise_codex_event_error("codex exec failed: ", validated)
+
+        if stderr_clean and not is_raw_json_stream(stderr_clean):
+            raise invocation_error(
+                format_runner_error_message("codex exec failed: ", stderr_clean),
+                raw_detail=stderr_clean,
+            )
+        if stdout_clean and not is_raw_json_stream(stdout_clean):
+            raise invocation_error(
+                format_runner_error_message("codex exec failed: ", stdout_clean),
+                raw_detail=stdout_clean,
+            )
+        if is_raw_json_stream(stdout_clean) or is_raw_json_stream(stderr_clean):
+            raise RunnerExecutionError(
+                f"codex exec failed: exit {returncode} (no error detail in stream)"
+            )
+        raise RunnerExecutionError(f"codex exec failed: exit {returncode}")
 
     def _invoke(
         self,
@@ -525,6 +740,9 @@ class CodexRunner:
             if effective_stop is not None and effective_stop.is_set():
                 raise RunnerExecutionError("codex exec cancelled by stop_event")
             start = time.monotonic()
+            proc: subprocess.CompletedProcess[str] | None = None
+            timeout_err: RunnerTimeoutError | None = None
+            spawn_err: RunnerExecutionError | None = None
             try:
                 proc = self._runner_fn(
                     argv,
@@ -539,16 +757,21 @@ class CodexRunner:
             except subprocess.TimeoutExpired as exc:
                 elapsed_ms = int((time.monotonic() - start) * 1000)
                 partial = format_timeout_partial_output(exc.stdout, exc.stderr)
-                raise RunnerTimeoutError(
+                timeout_err = RunnerTimeoutError(
                     f"codex exec timed out after {timeout_sec}s",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
-                ) from exc
+                )
             except (FileNotFoundError, PermissionError) as exc:
-                raise classify_spawn_os_error(
+                spawn_err = classify_spawn_os_error(
                     exc, executable=executable, cwd=cwd, label="codex exec"
-                ) from exc
+                )
+            if timeout_err is not None:
+                raise timeout_err
+            if spawn_err is not None:
+                raise spawn_err
+            assert proc is not None
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if proc.returncode != 0:
                 self._raise_nonzero_error(
@@ -561,6 +784,8 @@ class CodexRunner:
                 )
             return proc.stdout, elapsed_ms
 
+        bounded = None
+        spawn_err_bounded: RunnerExecutionError | None = None
         try:
             bounded = run_subprocess_bounded(
                 argv,
@@ -571,9 +796,12 @@ class CodexRunner:
                 stdin_text=prompt,
             )
         except (FileNotFoundError, PermissionError) as exc:
-            raise classify_spawn_os_error(
+            spawn_err_bounded = classify_spawn_os_error(
                 exc, executable=executable, cwd=cwd, label="codex exec"
-            ) from exc
+            )
+        if spawn_err_bounded is not None:
+            raise spawn_err_bounded
+        assert bounded is not None
         if bounded.timed_out:
             partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
             raise RunnerTimeoutError(
@@ -759,6 +987,7 @@ __all__ = [
     "SKEPTIC_VERIFY_JSON_SCHEMA",
     "CodexRunner",
     "RunnerExecutionError",
+    "RunnerPolicyRefusalError",
     "RunnerTimeoutError",
     "build_coding_prompt",
     "build_review_prompt",

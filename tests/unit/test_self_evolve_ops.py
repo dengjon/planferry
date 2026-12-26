@@ -757,10 +757,19 @@ def test_strict_json_schema_and_subprocess_evaluator_isolation(
                 }
             ],
         }
+        events = (
+            {"type": "thread.started", "thread_id": "t-eval"},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": json.dumps(payload)},
+            },
+            {"type": "turn.completed"},
+        )
         return subprocess.CompletedProcess(
             args=argv,
             returncode=0,
-            stdout=json.dumps({"text": json.dumps(payload)}) + "\n",
+            stdout="\n".join(json.dumps(ev) for ev in events) + "\n",
             stderr="",
         )
 
@@ -3517,10 +3526,19 @@ def test_evaluator_branch_normalization_shared_schema_codex_flags_and_final_only
 
     def _ok_codex(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured_argvs.append(list(argv))
+        events = (
+            {"type": "thread.started", "thread_id": "t-eval-ok"},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": valid_decision_json},
+            },
+            {"type": "turn.completed"},
+        )
         return subprocess.CompletedProcess(
             args=argv,
             returncode=0,
-            stdout=json.dumps({"text": valid_decision_json}) + "\n",
+            stdout="\n".join(json.dumps(ev) for ev in events) + "\n",
             stderr="",
         )
 

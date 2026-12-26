@@ -97,8 +97,11 @@ assert "--full-auto" not in args, args
 prompt = sys.stdin.read()
 if "FIX-901" in prompt:
     time.sleep(20)
+print(json.dumps({{"type": "thread.started", "thread_id": "t-fast"}}))
+print(json.dumps({{"type": "turn.started"}}))
 msg = {{"type": "item.completed", "item": {{"type": "agent_message", "text": "ok-fast"}}}}
 print(json.dumps(msg))
+print(json.dumps({{"type": "turn.completed"}}))
 """
     else:
         body = f"""#!{sys.executable}

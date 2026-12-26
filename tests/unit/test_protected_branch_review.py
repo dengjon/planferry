@@ -1473,8 +1473,19 @@ def test_member_json_and_config_precedence_with_real_runner_argv_capture(tmp_pat
     def _fake_codex_cli(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         with lock:
             captured_argvs.append(list(argv))
-        line = json.dumps({"text": json.dumps({"summary": "codex ok", "findings": []})})
-        return _completed(argv, stdout=line + "\n")
+        events = (
+            {"type": "thread.started", "thread_id": "t-pbr"},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json.dumps({"summary": "codex ok", "findings": []}),
+                },
+            },
+            {"type": "turn.completed"},
+        )
+        return _completed(argv, stdout="\n".join(json.dumps(ev) for ev in events) + "\n")
 
     def _real_capture_factory(
         runner_name: str,

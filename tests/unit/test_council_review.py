@@ -198,8 +198,20 @@ def _fake_agy_proc(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProce
 
 
 def _fake_codex_proc(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-    line = json.dumps({"text": json.dumps({"summary": "codex clean", "findings": []})})
-    return subprocess.CompletedProcess(args=argv, returncode=0, stdout=line + "\n", stderr="")
+    events = (
+        {"type": "thread.started", "thread_id": "t-council"},
+        {"type": "turn.started"},
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json.dumps({"summary": "codex clean", "findings": []}),
+            },
+        },
+        {"type": "turn.completed"},
+    )
+    stdout = "\n".join(json.dumps(ev) for ev in events) + "\n"
+    return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
 
 
 class _RecordingReviewRunner:
@@ -4733,3 +4745,184 @@ def test_plan_digest_unified_council_loop_and_advisory_untouched(tmp_path: Path)
     # Recording the current unified fingerprint passes approval_error()
     store.record_verification(run.id, legacy_fields[0])
     assert engine.runtime.approval_error(spec, run) is None
+
+
+@pytest.mark.parametrize("refusing_kind", ["codex", "antigravity"])
+def test_fix_021_policy_refusal_is_terminal_no_peer_replacement_and_preserves_peer_findings(
+    tmp_path: Path,
+    refusing_kind: str,
+) -> None:
+    """RunnerPolicyRefusalError takes 1 attempt, zero peer replacement, and preserves peer data."""
+    from forgecruise.council import BoundCouncilTarget
+
+    spec = SpecContract(
+        id="FIX-021",
+        slug="policy-refusal-council",
+        title="Policy refusal terminal seat handling",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    codex_calls: list[str] = []
+    agy_calls: list[str] = []
+    peer_finding = {
+        "severity": "major",
+        "category": "security",
+        "file_path": "app/core.py",
+        "line": 12,
+        "title": "Preserved sibling seat finding",
+        "detail": "Concrete defect found by healthy peer seat.",
+        "evidence_trace": "app/core.py:12 -> unchecked input -> crash",
+    }
+
+    def _codex_runner_fn(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        codex_calls.append(input)
+        if refusing_kind == "codex":
+            out = (
+                "\n".join(
+                    json.dumps(ev)
+                    for ev in (
+                        {"type": "thread.started", "thread_id": "t-ref"},
+                        {
+                            "type": "turn.failed",
+                            "error": {
+                                "code": "content_policy_violation",
+                                "message": "HTTP 403 Forbidden: blocked by safety policy",
+                            },
+                        },
+                    )
+                )
+                + "\n"
+            )
+            return subprocess.CompletedProcess(argv, 1, stdout=out, stderr="")
+        verdict = {"summary": "Codex sibling found issue", "findings": [peer_finding]}
+        out = (
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-ok"},
+                    {"type": "turn.started"},
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": json.dumps(verdict)},
+                    },
+                    {"type": "turn.completed"},
+                )
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    def _agy_runner_fn(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        agy_calls.append(input)
+        if refusing_kind == "antigravity":
+            out = (
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "ERROR",
+                            "finished_reason": "SAFETY",
+                            "error": {
+                                "code": "prohibited_content",
+                                "message": "403 Forbidden: refused by safety filter",
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+        verdict = {"summary": "Antigravity sibling found issue", "findings": [peer_finding]}
+        out = (
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": json.dumps(verdict),
+                        "structured_output": verdict,
+                    },
+                }
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        members=(
+            ResolvedCouncilMember("codex", "gpt-5.4", ReasoningEffort.HIGH, "configured"),
+            ResolvedCouncilMember("antigravity", "Gemini Neon", ReasoningEffort.HIGH, "configured"),
+        ),
+    )
+
+    res = execute_council_seats(
+        plan=plan,
+        run_id="run-021-council",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["app/core.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured",
+                0,
+                plan.members[0],
+                CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_codex_runner_fn),
+                "/usr/bin/codex",
+            ),
+            BoundCouncilTarget(
+                "configured",
+                1,
+                plan.members[1],
+                AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_agy_runner_fn),
+                "/usr/bin/agy",
+            ),
+        ),
+        model_retry_delays=(0.0,),
+        transient_retry_delays=(0.0, 0.0),
+    )
+
+    # Exactly 1 attempt per runner: zero retries on refusal AND zero peer replacement!
+    assert len(codex_calls) == 1
+    assert len(agy_calls) == 1
+    assert res.reassigned_seats == ()
+    assert res.complete is False
+    assert res.verdict == CouncilVerdict.INCOMPLETE
+
+    refused_seat = next(s for s in res.seat_results if s.runner_name == refusing_kind)
+    healthy_seat = next(s for s in res.seat_results if s.runner_name != refusing_kind)
+
+    assert refused_seat.status == "error"
+    assert refused_seat.reassigned_from is None
+    assert refused_seat.reassign_reason_code is None
+    assert refused_seat.review_result is None
+    assert refused_seat.error is not None
+
+    assert healthy_seat.status == "ok"
+    assert healthy_seat.review_result is not None
+    assert len(healthy_seat.review_result.findings) == 1
+    assert healthy_seat.review_result.findings[0].title == "Preserved sibling seat finding"
+    assert any(f.title == "Preserved sibling seat finding" for f in res.findings)
+    assert any(f.title == "Preserved sibling seat finding" for f in res.merged_result.findings)

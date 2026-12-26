@@ -24,8 +24,10 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners._protocol import (
+    MAX_RUNNER_DIAGNOSTIC_CHARS,
     ModelUnavailableError,
     RunnerExecutionError,
+    RunnerPolicyRefusalError,
     RunnerTimeoutError,
     RunnerUnavailableError,
 )
@@ -934,11 +936,17 @@ def test_antigravity_and_codex_preserve_resolved_finding_ids_for_round1_reconcil
             "findings": [],
         }
         stdout = (
-            json.dumps(
-                {
-                    "type": "item.completed",
-                    "item": {"type": "agent_message", "text": json.dumps(payload)},
-                }
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-r1"},
+                    {"type": "turn.started"},
+                    {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": json.dumps(payload)},
+                    },
+                    {"type": "turn.completed"},
+                )
             )
             + "\n"
         )
@@ -1511,3 +1519,439 @@ def test_antigravity_fix_019_multiline_coding_summary_and_zero_false_positives(
         res = AntigravityRunner(agy_bin="agy", runner_fn=clean_runner).run_coding(req, [])
         assert res.summary, f"Case {idx} should succeed without raising RunnerTimeoutError"
         assert res.output_log, f"Case {idx} should preserve response text"
+
+
+def test_antigravity_fix_021_policy_refusal_classification_and_false_positive_guards(
+    tmp_path: Path,
+) -> None:
+    """Antigravity classifies explicit terminal refusal metadata before availability heuristics."""
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-021-agy-ref",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/hosts/github.py"],
+    )
+
+    # 1. Explicit terminal provider refusal envelopes & terminal error events
+    refusal_cases: list[tuple[int, str, str]] = [
+        # Exit-0 SUCCESS envelope with SAFETY finished_reason
+        (
+            0,
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": "",
+                    "finished_reason": "SAFETY",
+                }
+            ),
+            "",
+        ),
+        # Exit-0 SUCCESS envelope with PROHIBITED_CONTENT finished_reason
+        (
+            0,
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": "partial",
+                    "finished_reason": "PROHIBITED_CONTENT",
+                }
+            ),
+            "",
+        ),
+        # Exit-0 ERROR envelope with content_policy_violation + 403 Forbidden message
+        (
+            0,
+            _stream_json_stdout(
+                {
+                    "status": "ERROR",
+                    "error": {
+                        "code": "content_policy_violation",
+                        "message": "HTTP 403 Forbidden: safety block",
+                    },
+                }
+            ),
+            "",
+        ),
+        # Exit-0 ERROR envelope with gRPC details[*].reason = PROHIBITED_CONTENT
+        (
+            0,
+            _stream_json_stdout(
+                {
+                    "status": "ERROR",
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "403 forbidden by policy",
+                        "details": [{"reason": "PROHIBITED_CONTENT"}],
+                    },
+                }
+            ),
+            "",
+        ),
+        # Exit-0 REFUSED status
+        (
+            0,
+            _stream_json_stdout({"status": "REFUSED", "error": "blocked"}),
+            "",
+        ),
+        # Nonzero exit with terminal {"event": "error"} policy refusal
+        (
+            1,
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"event": "init", "init": {"tools": ["view_file"]}},
+                    {
+                        "event": "error",
+                        "error": {"code": "policy_refusal", "message": "403 Forbidden"},
+                    },
+                )
+            )
+            + "\n",
+            "",
+        ),
+        # Nonzero exit with standalone validated JSON provider error object on stderr
+        (
+            1,
+            "",
+            json.dumps(
+                {
+                    "error": {
+                        "code": "safety_violation",
+                        "message": "403 Forbidden: blocked by safety policy",
+                    }
+                }
+            ),
+        ),
+    ]
+
+    for rc, out, err in refusal_cases:
+        runner = AntigravityRunner(
+            agy_bin="agy",
+            runner_fn=lambda argv, r=rc, o=out, e=err, **_kw: subprocess.CompletedProcess(
+                argv, r, o, e
+            ),
+        )
+        with pytest.raises(RunnerPolicyRefusalError) as exc_info:
+            runner.run_review(review_req)
+        assert type(exc_info.value) is RunnerPolicyRefusalError
+        assert len(str(exc_info.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+
+    # 2. Generic stderr refusal phrases MUST NOT trigger RunnerPolicyRefusalError
+    for stderr_phrase, expected_type in (
+        ("Request refused due to safety policy", RunnerExecutionError),
+        ("HTTP 403 Forbidden: content_policy_violation", RunnerUnavailableError),
+        ("I cannot assist with that request", RunnerExecutionError),
+    ):
+        runner_p = AntigravityRunner(
+            agy_bin="agy",
+            runner_fn=lambda argv, e=stderr_phrase, **_kw: subprocess.CompletedProcess(
+                argv, 1, "", e
+            ),
+        )
+        with pytest.raises(RunnerExecutionError) as exc_p:
+            runner_p.run_review(review_req)
+        assert type(exc_p.value) is expected_type
+
+    # 3. Earlier non-terminal step_update refusal + review findings quoting refusal metadata
+    #    MUST NOT trigger RunnerPolicyRefusalError
+    safe_ndjson = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"event": "init", "init": {"note": "SAFETY PROHIBITED_CONTENT"}},
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool_result",
+                        "finished_reason": "SAFETY",
+                        "text_delta": "policy_refusal",
+                    },
+                },
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "finished_reason": "stop",
+                        "response": '{"summary":"Checked SAFETY refusal path.","findings":[]}',
+                        "structured_output": {
+                            "summary": "Checked SAFETY and content_policy_violation refusal path.",
+                            "findings": [
+                                {
+                                    "severity": "minor",
+                                    "category": "correctness",
+                                    "file_path": "forgecruise/hosts/github.py",
+                                    "line": 10,
+                                    "title": "Mention policy_refusal in docs",
+                                    "detail": "Document PROHIBITED_CONTENT handling.",
+                                }
+                            ],
+                        },
+                    },
+                },
+            )
+        )
+        + "\n"
+    )
+    res_safe = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, safe_ndjson, ""),
+    ).run_review(review_req)
+    assert res_safe.passed is True
+    assert len(res_safe.findings) == 1
+
+
+def test_antigravity_fix_021_bounded_diagnostics_timeout_partial_and_untruncated_review(
+    tmp_path: Path,
+) -> None:
+    """Antigravity bounds error text & timeout partials independently <=512 without stream leaks."""
+    spec = _sample_spec()
+    coding_req = CodingRequest(
+        run_id="run-021-agy-diag",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        timeout_sec=600,
+    )
+    review_req = ReviewRequest(
+        run_id="run-021-agy-diag",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/hosts/github.py"],
+    )
+
+    secret_gh = "ghp_" + "1234567890abcdef123456"
+    secret_openai = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz012345"
+    init_sentinel = "AGY-RUN-094-GIANT-INIT-SENTINEL"
+
+    # 1. Timeout with giant init stream + safe assistant step_update delta + secret
+    giant_init = json.dumps(
+        {
+            "event": "init",
+            "conversation_id": "conv-to-094",
+            "init": {
+                "sentinel": init_sentinel,
+                "secret": secret_gh,
+                "tools": [{"name": f"tool_{i}", "schema": "X" * 200} for i in range(40)],
+            },
+        }
+    )
+    assistant_step = json.dumps(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "text_delta": (
+                    f"HEAD_PROGRESS {secret_openai}\n"
+                    + ("working line " + ("w" * 40) + "\n") * 30
+                    + "TAIL_SAFE_PROGRESS"
+                ),
+            },
+        }
+    )
+    timeout_stream = f"{giant_init}\n{assistant_step}\n"
+
+    def _timeout_fn(argv: list[str], *, timeout: int, **_kw: Any) -> Any:
+        assert timeout == 630
+        raise subprocess.TimeoutExpired(
+            cmd=argv, timeout=timeout, output=timeout_stream, stderr=f"err {secret_gh}"
+        )
+
+    with pytest.raises(RunnerTimeoutError) as exc_to:
+        AntigravityRunner(agy_bin="agy", runner_fn=_timeout_fn).run_coding(coding_req, [])
+    assert exc_to.value.timeout_sec == 600
+    assert len(str(exc_to.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert len(exc_to.value.partial_output) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert exc_to.value.__cause__ is None
+    assert exc_to.value.__context__ is None
+    assert init_sentinel not in exc_to.value.partial_output
+    assert init_sentinel not in str(exc_to.value)
+    assert secret_gh not in exc_to.value.partial_output
+    assert secret_openai not in exc_to.value.partial_output
+    assert "TAIL_SAFE_PROGRESS" in exc_to.value.partial_output
+
+    # 2. Exit-0 missing terminal result event after giant init stream -> zero raw stream leak
+    with pytest.raises(RunnerExecutionError) as exc_missing:
+        AntigravityRunner(
+            agy_bin="agy",
+            runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+                argv, 0, f"{giant_init}\n", ""
+            ),
+        ).run_coding(coding_req, [])
+    assert len(str(exc_missing.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert "without a terminal result event" in str(exc_missing.value)
+    assert init_sentinel not in str(exc_missing.value)
+    assert secret_gh not in str(exc_missing.value)
+
+    # 3. Successful large review payload (>2000 chars) stays completely UNTRUNCATED
+    long_detail = "Detailed review analysis: " + ("R" * 2400) + " END_DETAIL"
+    big_struct = {
+        "summary": "Comprehensive review " + ("S" * 600) + " END_SUMMARY",
+        "findings": [
+            {
+                "severity": "major",
+                "category": "correctness",
+                "file_path": "forgecruise/hosts/github.py",
+                "line": 15,
+                "title": "Large payload preserved",
+                "detail": long_detail,
+            }
+        ],
+    }
+    res_big = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+            argv,
+            0,
+            _stream_json_stdout(
+                {
+                    "status": "SUCCESS",
+                    "response": json.dumps(big_struct),
+                    "structured_output": big_struct,
+                }
+            ),
+            "",
+        ),
+    ).run_review(review_req)
+    assert len(res_big.summary) > 600
+    assert res_big.summary.endswith("END_SUMMARY")
+    assert res_big.findings[0].detail == long_detail
+    assert len(res_big.output_log) > 3000
+
+
+def test_fix_021_run_094_giant_init_stream_nonzero_persisted_bounded_in_runtime_store(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Verify run-094 giant init-stream nonzero failure stays bounded & clean in RuntimeStore."""
+    from forgecruise.config import HostKind, ProjectConfig
+    from forgecruise.engine import WorkflowEngine
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.models import RunPhase, StepKind, StepStatus
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.runners.mock import MockRunner
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    secret_gh = "ghp_" + "run094secretabcdef123456"
+    secret_openai = "sk-proj-" + "run094secret0123456789abcdefgh"
+    init_sentinel = "RUN-094-GIANT-INIT-PAYLOAD-SENTINEL"
+
+    giant_agy_init = (
+        json.dumps(
+            {
+                "event": "init",
+                "conversation_id": "conv-run-094",
+                "init": {
+                    "cwd": "/workspace/run-094",
+                    "sentinel": init_sentinel,
+                    "env_token": secret_gh,
+                    "api_key": secret_openai,
+                    "tools": [{"name": f"tool_{i}", "desc": "T" * 400} for i in range(60)],
+                },
+            }
+        )
+        + "\n"
+    )
+    assert len(giant_agy_init) > 20_000
+
+    giant_codex_stream = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-run-094"},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "text": f"{init_sentinel} {secret_gh} {secret_openai} " + ("C" * 20_000),
+                    },
+                },
+            )
+        )
+        + "\n"
+    )
+
+    for label, coding_runner in (
+        (
+            "antigravity",
+            AntigravityRunner(
+                agy_bin="agy",
+                runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+                    argv, 1, giant_agy_init, ""
+                ),
+            ),
+        ),
+        (
+            "codex",
+            CodexRunner(
+                codex_bin="codex",
+                runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+                    argv, 1, giant_codex_stream, ""
+                ),
+            ),
+        ),
+    ):
+        cfg = ProjectConfig(
+            host=HostKind.LOCAL,
+            default_branch="main",
+            default_verify_cmd="true",
+        )
+        spec_store = FilesystemSpecStore(temp_repo / "specs", repo_root=temp_repo)
+        spec_store.ensure_dirs()
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"run-094-{label}",
+            title=f"Run 094 bounded failure ({label})",
+            target_branch="main",
+            spec_review=False,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec.id)
+        db_path = tmp_path / f"runtime-{label}.db"
+        with RuntimeStore(db_path) as store:
+            sandbox = GitWorktreeSandbox(
+                temp_repo,
+                protected_paths=cfg.protected_paths,
+                worktrees_root=tmp_path / f"wt-{label}",
+                state_dir=tmp_path / f"state-{label}",
+            )
+            engine = WorkflowEngine(
+                repo_root=temp_repo,
+                config=cfg,
+                spec_store=spec_store,
+                store=store,
+                sandbox=sandbox,
+                runner=coding_runner,
+                review_runner=MockRunner(),
+                host=LocalGitAdapter(temp_repo, store),
+            )
+            run = engine.execute_spec(spec_store.get_spec(spec.id))
+            assert run.phase == RunPhase.NEEDS_HUMAN
+
+            persisted_run = store.get_run(run.id)
+            assert persisted_run is not None
+            steps = store.list_steps(run.id)
+            coding_steps = [s for s in steps if s.kind == StepKind.CODING]
+            assert len(coding_steps) == 1
+            step = coding_steps[0]
+            assert step.status == StepStatus.FAILED
+
+            # Persisted summary, output_excerpt, and run.status_reason all stay bounded & clean
+            assert len(step.summary) <= MAX_RUNNER_DIAGNOSTIC_CHARS + 32
+            assert len(step.output_excerpt) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+            assert len(persisted_run.status_reason) <= MAX_RUNNER_DIAGNOSTIC_CHARS + 32
+            for field_text in (step.summary, step.output_excerpt, persisted_run.status_reason):
+                assert init_sentinel not in field_text
+                assert secret_gh not in field_text
+                assert secret_openai not in field_text
+                assert '"event": "init"' not in field_text
+                assert '"event":"init"' not in field_text
+                assert '"thread.started"' not in field_text

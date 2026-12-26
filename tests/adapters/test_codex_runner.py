@@ -33,10 +33,12 @@ from forgecruise.runners._protocol import (
     CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
     LEDGER_AUDIT_JSON_SCHEMA,
     MAX_AUTOFIX_FINDINGS_BYTES,
+    MAX_RUNNER_DIAGNOSTIC_CHARS,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
     ModelUnavailableError,
     RunnerExecutionError,
+    RunnerPolicyRefusalError,
     RunnerTimeoutError,
     RunnerUnavailableError,
     TransientRunnerError,
@@ -53,6 +55,23 @@ from forgecruise.runners._protocol import (
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, _extract_codex_text
 from forgecruise.runners.mock import _default_target_file
+
+
+def _codex_turn_stream(*messages: str, thread_id: str = "t-test") -> str:
+    """Build a valid ordered `codex exec --json` JSONL stream ending in `turn.completed`."""
+    events: list[dict[str, Any]] = [
+        {"type": "thread.started", "thread_id": thread_id},
+        {"type": "turn.started"},
+    ]
+    for msg in messages:
+        events.append(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": msg},
+            }
+        )
+    events.append({"type": "turn.completed"})
+    return "\n".join(json.dumps(ev) for ev in events) + "\n"
 
 
 def _sample_spec() -> SpecContract:
@@ -114,11 +133,19 @@ def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
                     }
                 ],
             }
-            jsonl = json.dumps({"type": "message", "text": f"```json\n{json.dumps(verdict)}\n```"})
-            return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=_codex_turn_stream(f"```json\n{json.dumps(verdict)}\n```"),
+                stderr="",
+            )
 
-        jsonl = json.dumps({"type": "message", "text": "Updated forgecruise/specs.py cleanly."})
-        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=_codex_turn_stream("Updated forgecruise/specs.py cleanly."),
+            stderr="",
+        )
 
     runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
 
@@ -208,13 +235,13 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
     def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured_argvs.append(list(argv))
         if "--sandbox" in argv and "read-only" in argv:
-            jsonl = json.dumps(
-                {"type": "message", "text": json.dumps({"summary": "clean", "findings": []})}
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=_codex_turn_stream(json.dumps({"summary": "clean", "findings": []})),
+                stderr="",
             )
-            return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
-        return subprocess.CompletedProcess(
-            argv, 0, stdout=json.dumps({"type": "message", "text": "done"}) + "\n", stderr=""
-        )
+        return subprocess.CompletedProcess(argv, 0, stdout=_codex_turn_stream("done"), stderr="")
 
     coding_req = CodingRequest(
         run_id="run-me",
@@ -298,7 +325,7 @@ def test_codex_runner_error_handling_and_strict_json_extraction(tmp_path: Path) 
 
     def bad_json_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
-            argv, 0, stdout='{"type":"message","text":"not json verdict"}\n', stderr=""
+            argv, 0, stdout=_codex_turn_stream("not json verdict"), stderr=""
         )
 
     runner_bad_json = CodexRunner(codex_bin="codex", runner_fn=bad_json_runner)
@@ -539,13 +566,13 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
     ) -> subprocess.CompletedProcess[str]:
         observed_timeouts.append(timeout)
         if "--sandbox" in argv and "read-only" in argv:
-            jsonl = json.dumps(
-                {"type": "message", "text": json.dumps({"summary": "ok", "findings": []})}
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=_codex_turn_stream(json.dumps({"summary": "ok", "findings": []})),
+                stderr="",
             )
-            return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
-        return subprocess.CompletedProcess(
-            argv, 0, stdout=json.dumps({"type": "message", "text": "done"}) + "\n", stderr=""
-        )
+        return subprocess.CompletedProcess(argv, 0, stdout=_codex_turn_stream("done"), stderr="")
 
     default_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
     assert default_runner.coding_timeout_sec == 1800
@@ -689,11 +716,18 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
     assert len(findings) == 1
 
     # Reasoning-only JSONL stream produces empty string and fails closed (never parses reasoning!)
-    reasoning_only = json.dumps(
-        {
-            "type": "item.completed",
-            "item": {"type": "reasoning", "text": '{"summary":"fake","findings":[]}'},
-        }
+    reasoning_only = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t-r"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "reasoning", "text": '{"summary":"fake","findings":[]}'},
+                }
+            ),
+            json.dumps({"type": "turn.completed"}),
+        ]
     )
     assert _extract_codex_text(reasoning_only, final_only=True) == ""
     with pytest.raises(RunnerExecutionError):
@@ -766,13 +800,7 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         return subprocess.CompletedProcess(
             argv,
             0,
-            stdout=json.dumps(
-                {
-                    "type": "item.completed",
-                    "item": {"type": "agent_message", "text": json.dumps(payload)},
-                }
-            )
-            + "\n",
+            stdout=_codex_turn_stream(json.dumps(payload)),
             stderr="",
         )
 
@@ -1091,15 +1119,7 @@ def test_codex_runner_pinned_ref_inspection_and_toolless_patch_file_fallback(
         payload: dict[str, Any] = {"summary": "Clean.", "findings": [], "incomplete_reason": None}
         if "run-incomplete" in input or "FORCE_INCOMPLETE" in input:
             payload["incomplete_reason"] = "Could not inspect all changed hunks."
-        stdout = (
-            json.dumps(
-                {
-                    "type": "item.completed",
-                    "item": {"type": "agent_message", "text": json.dumps(payload)},
-                }
-            )
-            + "\n"
-        )
+        stdout = _codex_turn_stream(json.dumps(payload))
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
     big_diff = (
@@ -1276,6 +1296,8 @@ entries.append(args)
 log_path.write_text(json.dumps(entries), encoding="utf-8")
 
 _ = sys.stdin.read()
+print(json.dumps({{"type": "thread.started", "thread_id": "t-cli"}}))
+print(json.dumps({{"type": "turn.started"}}))
 if "read-only" in args:
     verdict = {{"summary": "Clean review.", "findings": []}}
     item = {{"type": "agent_message", "text": json.dumps(verdict)}}
@@ -1283,6 +1305,7 @@ if "read-only" in args:
 else:
     event = {{"type": "item.completed", "item": {{"type": "agent_message", "text": "Coded ok."}}}}
 print(json.dumps(event))
+print(json.dumps({{"type": "turn.completed"}}))
 """
     path.write_text(body, encoding="utf-8")
     path.chmod(0o755)
@@ -1863,8 +1886,9 @@ def test_skeptic_and_ledger_audit_schemas_and_runners_handle_incomplete_reason(
             _payload: dict[str, Any] = payload,
             **_kwargs: Any,
         ) -> subprocess.CompletedProcess[str]:
-            line = json.dumps({"type": "message", "text": json.dumps(_payload)})
-            return subprocess.CompletedProcess(argv, 0, stdout=f"{line}\n", stderr="")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=_codex_turn_stream(json.dumps(_payload)), stderr=""
+            )
 
         codex_res = CodexRunner(codex_bin="codex", runner_fn=_codex_fn).run_review(req)
         assert codex_res.completion_status == ReviewCompletionStatus.INCOMPLETE
@@ -2021,7 +2045,7 @@ def test_autofix_prompt_delivers_actionable_evidence_escaping_and_minimal_patch_
         return subprocess.CompletedProcess(
             argv,
             0,
-            stdout=json.dumps({"type": "message", "text": text}) + "\n",
+            stdout=_codex_turn_stream(text),
             stderr="",
         )
 
@@ -2538,9 +2562,7 @@ def test_build_coding_prompt_authorized_protected_paths_stages_escaping_and_isol
             text = json.dumps({"summary": "Clean", "findings": []})
         else:
             text = "Applied edits."
-        return subprocess.CompletedProcess(
-            argv, 0, stdout=json.dumps({"type": "message", "text": text}) + "\n", stderr=""
-        )
+        return subprocess.CompletedProcess(argv, 0, stdout=_codex_turn_stream(text), stderr="")
 
     runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
     runner.run_coding(base_req, [lesson])
@@ -2562,3 +2584,551 @@ def test_build_coding_prompt_authorized_protected_paths_stages_escaping_and_isol
     assert "LES-001" not in review_stdin
     assert "Active Engineering Lessons" not in review_stdin
     assert "Authorized Protected Paths (Permitted for This Spec)" not in review_stdin
+
+
+def test_codex_fix_021_strict_terminal_turn_validation_for_coding_and_review(
+    tmp_path: Path,
+) -> None:
+    """CodexRunner enforces ordered terminal `turn.completed` for both coding and review."""
+    spec = _sample_spec()
+    coding_req = CodingRequest(
+        run_id="run-021-strict",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-021-strict",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    draft_coding_item = json.dumps(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Draft edit."}}
+    )
+    draft_review_item = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json.dumps({"summary": "Draft clean", "findings": []}),
+            },
+        }
+    )
+
+    def _invalid_streams(draft_item: str) -> list[tuple[str, str]]:
+        return [
+            ("empty stdout", ""),
+            ("whitespace stdout", "   \n\t\n"),
+            ("plain non-JSON text", "Updated specs.py cleanly\n"),
+            ("missing turn.completed", f"{draft_item}\n"),
+            (
+                "draft followed by turn.failed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.failed", "error": {"message": "context limit"}})
+                + "\n",
+            ),
+            (
+                "draft followed by unresolved error",
+                f"{draft_item}\n" + json.dumps({"type": "error", "message": "stream broke"}) + "\n",
+            ),
+            (
+                "draft followed by unrecovered error then turn.completed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "error", "message": "unrecovered error"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+            ),
+            (
+                "stray leading non-JSON text",
+                "STRAY BANNER\n"
+                + f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+            ),
+            (
+                "stray trailing non-JSON text after turn.completed",
+                f"{draft_item}\n" + json.dumps({"type": "turn.completed"}) + "\nTRAILING GARBAGE\n",
+            ),
+            (
+                "truncated JSONL line",
+                f"{draft_item}\n" + '{"type": "turn.completed"',
+            ),
+            (
+                "non-object JSONL line",
+                f"{draft_item}\n[1, 2, 3]\n" + json.dumps({"type": "turn.completed"}) + "\n",
+            ),
+            (
+                "contradictory turn.failed after turn.completed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n"
+                + json.dumps({"type": "turn.failed", "error": {"message": "late fail"}})
+                + "\n",
+            ),
+            (
+                "contradictory error after turn.completed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n"
+                + json.dumps({"type": "error", "message": "late error"})
+                + "\n",
+            ),
+            (
+                "trailing item after turn.completed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n"
+                + f"{draft_item}\n",
+            ),
+            (
+                "duplicate turn.completed",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+            ),
+            (
+                "out-of-order turn.started after item",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.started"})
+                + "\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+            ),
+            (
+                "out-of-order thread.started after turn.started",
+                json.dumps({"type": "turn.started"})
+                + "\n"
+                + json.dumps({"type": "thread.started", "thread_id": "t-late"})
+                + "\n"
+                + f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed"})
+                + "\n",
+            ),
+            (
+                "turn.completed with failed status",
+                f"{draft_item}\n"
+                + json.dumps({"type": "turn.completed", "status": "failed"})
+                + "\n",
+            ),
+        ]
+
+    for label, stream in _invalid_streams(draft_coding_item):
+        runner = CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, s=stream, **_kw: subprocess.CompletedProcess(argv, 0, s, ""),
+        )
+        with pytest.raises(RunnerExecutionError):
+            runner.run_coding(coding_req, [])
+        assert label  # keeps loop label visible on assertion failure
+
+    for label, stream in _invalid_streams(draft_review_item):
+        runner = CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, s=stream, **_kw: subprocess.CompletedProcess(argv, 0, s, ""),
+        )
+        with pytest.raises(RunnerExecutionError):
+            runner.run_review(review_req)
+        assert label
+
+    # Valid multi-turn + recoverable intermediate error + empty coding completion succeed cleanly
+    multi_turn_coding = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-multi"},
+                {"type": "turn.started"},
+                {"type": "error", "message": "Reconnecting... 1/3"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "Step 1"}},
+                {"type": "turn.completed"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "Step 2"}},
+                {"type": "turn.completed"},
+            )
+        )
+        + "\n"
+    )
+    res_multi = CodexRunner(
+        codex_bin="codex",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, multi_turn_coding, ""),
+    ).run_coding(coding_req, [])
+    assert res_multi.summary == "Step 1"
+    assert res_multi.output_log == "Step 1\nStep 2"
+
+    empty_coding_completed = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-empty"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "file_change", "text": "a.py"}},
+                {"type": "turn.completed"},
+            )
+        )
+        + "\n"
+    )
+    res_empty = CodexRunner(
+        codex_bin="codex",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 0, empty_coding_completed, ""
+        ),
+    ).run_coding(coding_req, [])
+    assert res_empty.summary == "Codex coding completed"
+    assert res_empty.output_log == ""
+
+
+def test_codex_fix_021_policy_refusal_classification_precedence_and_false_positive_guards(
+    tmp_path: Path,
+) -> None:
+    """RunnerPolicyRefusalError triggers strictly from terminal refusal metadata before avail."""
+    from forgecruise.ops.evaluator import _redact_runner_error
+
+    # 1. Message-only constructor compatible with ops/evaluator._redact_runner_error
+    secret_tok = "ghp_" + "9876543210abcdef987654"
+    direct_refusal = RunnerPolicyRefusalError(f"Policy refused with {secret_tok}")
+    assert isinstance(direct_refusal, RunnerExecutionError)
+    assert not isinstance(direct_refusal, (ModelUnavailableError, RunnerUnavailableError))
+    assert not isinstance(direct_refusal, (TransientRunnerError, RunnerTimeoutError))
+    assert secret_tok not in str(direct_refusal)
+    redacted_copy = _redact_runner_error(direct_refusal)
+    assert type(redacted_copy) is RunnerPolicyRefusalError
+
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-021-refusal",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    # 2. Explicit terminal provider refusal metadata triggers RunnerPolicyRefusalError BEFORE
+    #    availability heuristics (even when message contains 403 / forbidden / model unavailable)
+    refusal_streams: list[tuple[int, str, str]] = [
+        # turn.failed with content_policy_violation + 403 Forbidden message
+        (
+            1,
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-r1"},
+                    {
+                        "type": "turn.failed",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "content_policy_violation",
+                            "message": "HTTP 403 Forbidden: blocked by safety policy",
+                        },
+                    },
+                )
+            )
+            + "\n",
+            "WARN codex: Model metadata for 'gpt-6.3-astra' not found\n",
+        ),
+        # Exit-0 turn.failed with policy_refusal code
+        (
+            0,
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {"code": "policy_refusal", "message": "model unavailable by policy"},
+                }
+            )
+            + "\n",
+            "",
+        ),
+        # turn.completed with explicit stop_reason="refusal"
+        (
+            0,
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-r3"},
+                    {"type": "turn.started"},
+                    {"type": "turn.completed", "stop_reason": "refusal"},
+                )
+            )
+            + "\n",
+            "",
+        ),
+        # Terminal assistant item with explicit OpenAI refusal content block
+        (
+            0,
+            "\n".join(
+                json.dumps(ev)
+                for ev in (
+                    {"type": "thread.started", "thread_id": "t-r4"},
+                    {"type": "turn.started"},
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "content": [
+                                {"type": "refusal", "refusal": "I cannot assist with that request."}
+                            ],
+                        },
+                    },
+                    {"type": "turn.completed"},
+                )
+            )
+            + "\n",
+            "",
+        ),
+        # Nonzero exit with narrowly validated JSON provider error object on stderr
+        (
+            1,
+            "",
+            json.dumps(
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "content_policy_violation",
+                        "message": "403 Forbidden: request refused",
+                    }
+                }
+            ),
+        ),
+    ]
+
+    for rc, out, err in refusal_streams:
+        runner = CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, r=rc, o=out, e=err, **_kw: subprocess.CompletedProcess(
+                argv, r, o, e
+            ),
+        )
+        with pytest.raises(RunnerPolicyRefusalError) as exc_info:
+            runner.run_review(review_req)
+        assert type(exc_info.value) is RunnerPolicyRefusalError
+        assert len(str(exc_info.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+
+    # 3. Generic stderr refusal phrases MUST NOT trigger RunnerPolicyRefusalError
+    for stderr_phrase, expected_type in (
+        ("Your request was rejected by our safety system", RunnerExecutionError),
+        ("Request refused due to content_policy_violation", RunnerExecutionError),
+        ("HTTP 403 Forbidden: safety policy blocked request", RunnerUnavailableError),
+        ("I cannot help with that request because of policy", RunnerExecutionError),
+    ):
+        runner_phrase = CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, e=stderr_phrase, **_kw: subprocess.CompletedProcess(
+                argv, 1, "", e
+            ),
+        )
+        with pytest.raises(RunnerExecutionError) as exc_p:
+            runner_phrase.run_review(review_req)
+        assert type(exc_p.value) is expected_type
+
+    # 4. Quoted prompts, tool outputs, review findings, and recovered intermediate errors
+    #    MUST NOT trigger RunnerPolicyRefusalError
+    verdict_quoting_refusal = {
+        "summary": "Reviewed content_policy_violation and policy_refusal handling.",
+        "findings": [
+            {
+                "severity": "minor",
+                "category": "correctness",
+                "file_path": "forgecruise/specs.py",
+                "line": 1,
+                "title": "Check content_policy_violation and SAFETY refusal branch",
+                "detail": 'Handle {"type": "refusal", "code": "policy_refusal"} cleanly.',
+            }
+        ],
+    }
+    recovered_and_quoted_stream = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-safe"},
+                {"type": "turn.started"},
+                {
+                    "type": "error",
+                    "code": "content_policy_violation",
+                    "message": "transient intermediate error that recovered",
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "text": '{"error": {"code": "content_policy_violation"}}',
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "reasoning",
+                        "text": "Evaluating policy_refusal and stop_reason=refusal test cases",
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json.dumps(verdict_quoting_refusal),
+                    },
+                },
+                {"type": "turn.completed"},
+            )
+        )
+        + "\n"
+    )
+    res_safe = CodexRunner(
+        codex_bin="codex",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 0, recovered_and_quoted_stream, ""
+        ),
+    ).run_review(review_req)
+    assert res_safe.passed is True
+    assert len(res_safe.findings) == 1
+    assert "content_policy_violation" in res_safe.findings[0].title
+
+
+def test_codex_fix_021_bounded_sanitized_diagnostics_and_untruncated_review_payload(
+    tmp_path: Path,
+) -> None:
+    """Codex error text and timeout partials stay <=512 chars with no raw stream or secret cause."""
+    spec = _sample_spec()
+    coding_req = CodingRequest(
+        run_id="run-021-diag",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-021-diag",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    secret_openai = "sk-proj-" + "zyxwvutsrqponmlkjihgfedcba012345"
+    secret_gh = "ghp_" + "abcdef1234567890abcdef"
+    raw_sentinel = "GIANT-CODEX-TOOL-STREAM-SENTINEL"
+
+    # 1. Giant JSONL stream nonzero failure with empty stderr -> ZERO raw-stream fallback
+    giant_jsonl = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-giant"},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "text": f"{raw_sentinel} {secret_openai} " + ("Z" * 8000),
+                    },
+                },
+            )
+        )
+        + "\n"
+    )
+    with pytest.raises(RunnerExecutionError) as exc_stream:
+        CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, giant_jsonl, ""),
+        ).run_coding(coding_req, [])
+    assert len(str(exc_stream.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert raw_sentinel not in str(exc_stream.value)
+    assert secret_openai not in str(exc_stream.value)
+    assert exc_stream.value.__cause__ is None
+    assert exc_stream.value.__context__ is None
+
+    # 2. Giant stderr with secrets -> redacted and bounded <= 512 chars INCLUDING prefix
+    giant_stderr = f"HEAD_ERR {secret_gh} " + ("E" * 3000) + f" TAIL_ERR {secret_openai}"
+    with pytest.raises(RunnerExecutionError) as exc_stderr:
+        CodexRunner(
+            codex_bin="codex",
+            runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", giant_stderr),
+        ).run_coding(coding_req, [])
+    err_str = str(exc_stderr.value)
+    assert err_str.startswith("codex exec failed: ")
+    assert len(err_str) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert secret_gh not in err_str
+    assert secret_openai not in err_str
+    assert "[REDACTED]" in err_str
+
+    # 3. Timeout with giant JSONL stream + assistant progress + secrets -> independent <= 512
+    #    bounds, safe assistant evidence retained, ZERO raw stream or secret-bearing cause
+    timeout_jsonl = (
+        "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "thread.started", "thread_id": "t-to"},
+                {
+                    "type": "item.completed",
+                    "item": {"type": "command_execution", "text": f"{raw_sentinel} {secret_gh}"},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": (
+                            f"PROGRESS_HEAD {secret_openai}\n"
+                            + ("mid line " + ("m" * 40) + "\n") * 40
+                            + "SAFE_TAIL_MARKER"
+                        ),
+                    },
+                },
+            )
+        )
+        + "\n"
+    )
+
+    def _timeout_fn(argv: list[str], *, timeout: int, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(
+            cmd=argv,
+            timeout=timeout,
+            output=timeout_jsonl,
+            stderr=f"stderr secret={secret_gh}",
+        )
+
+    with pytest.raises(RunnerTimeoutError) as exc_to:
+        CodexRunner(codex_bin="codex", coding_timeout_sec=120, runner_fn=_timeout_fn).run_coding(
+            coding_req, []
+        )
+    assert exc_to.value.timeout_sec == 120
+    assert len(str(exc_to.value)) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert len(exc_to.value.partial_output) <= MAX_RUNNER_DIAGNOSTIC_CHARS
+    assert exc_to.value.__cause__ is None
+    assert exc_to.value.__context__ is None
+    assert raw_sentinel not in exc_to.value.partial_output
+    assert secret_openai not in exc_to.value.partial_output
+    assert secret_gh not in exc_to.value.partial_output
+    assert "SAFE_TAIL_MARKER" in exc_to.value.partial_output
+
+    # 4. Successful large review payload (>2000 chars) stays completely UNTRUNCATED
+    long_detail = "Detailed evidence trace: " + ("D" * 2400) + " END_OF_DETAIL"
+    big_verdict = {
+        "summary": "Large clean-structured review " + ("S" * 600) + " END_OF_SUMMARY",
+        "findings": [
+            {
+                "severity": "major",
+                "category": "correctness",
+                "file_path": "forgecruise/specs.py",
+                "line": 12,
+                "title": "Large payload check",
+                "detail": long_detail,
+            }
+        ],
+    }
+    res_big = CodexRunner(
+        codex_bin="codex",
+        runner_fn=lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 0, _codex_turn_stream(json.dumps(big_verdict)), ""
+        ),
+    ).run_review(review_req)
+    assert len(res_big.summary) > 600
+    assert res_big.summary.endswith("END_OF_SUMMARY")
+    assert res_big.findings[0].detail == long_detail
+    assert len(res_big.output_log) > 3000

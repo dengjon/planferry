@@ -197,6 +197,8 @@ def _create_fake_codex_cli(
                     "summary": "Independent review completed cleanly.",
                     "findings": cfg.get("review_findings", []),
                 }}
+                print(json.dumps({{"type": "thread.started", "thread_id": "t-rev"}}), flush=True)
+                print(json.dumps({{"type": "turn.started"}}), flush=True)
                 event = {{
                     "type": "item.completed",
                     "item": {{
@@ -205,6 +207,7 @@ def _create_fake_codex_cli(
                     }},
                 }}
                 print(json.dumps(event), flush=True)
+                print(json.dumps({{"type": "turn.completed"}}), flush=True)
                 return 0
 
             # Coding mode: optionally spawn a detached grandchild holding stdout open.
@@ -259,6 +262,8 @@ def _create_fake_codex_cli(
                     check=True,
                 )
 
+            print(json.dumps({{"type": "thread.started", "thread_id": "t-code"}}), flush=True)
+            print(json.dumps({{"type": "turn.started"}}), flush=True)
             event = {{
                 "type": "item.completed",
                 "item": {{
@@ -267,6 +272,7 @@ def _create_fake_codex_cli(
                 }},
             }}
             print(json.dumps(event), flush=True)
+            print(json.dumps({{"type": "turn.completed"}}), flush=True)
             return 0
 
 
