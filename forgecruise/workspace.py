@@ -2258,29 +2258,24 @@ class GitWorktreeSandbox:
         if cur_head != expected_head_sha or merge_head != expected_target_sha:
             return False
         proc = self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+        tracked_clean = False
         if proc.returncode == 0 and self._read_merge_head(worktree_path) is None:
             st = self._run_git(
                 ["status", "--porcelain", "--untracked-files=no", "-z"],
                 cwd=worktree_path,
                 check=False,
             )
-            if st.returncode == 0 and not st.stdout:
-                return True
-        # Exclusive ownership of a clean-started merge at `(expected_head_sha, expected_target_sha)`
-        # is verified above; fall back to hard reset if runner modified auto-merged/tracked files.
-        reset_proc = self._run_git(
-            ["reset", "--hard", expected_head_sha],
-            cwd=worktree_path,
-            check=False,
-        )
-        if reset_proc.returncode != 0 or self._read_merge_head(worktree_path) is not None:
-            return False
-        post_st = self._run_git(
-            ["status", "--porcelain", "--untracked-files=no", "-z"],
-            cwd=worktree_path,
-            check=False,
-        )
-        return post_st.returncode == 0 and not post_st.stdout
+            tracked_clean = st.returncode == 0 and not st.stdout
+        if not tracked_clean:
+            # Runner edits to tracked or auto-merged files can survive or prevent abort.
+            reset = self._run_git(
+                ["reset", "--hard", expected_head_sha], cwd=worktree_path, check=False
+            )
+            if reset.returncode != 0 or self._read_merge_head(worktree_path) is not None:
+                return False
+        # The owned merge started without untracked files. Preserve ignored inputs.
+        clean = self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
+        return clean.returncode == 0 and self._is_self_owned_clean_worktree(worktree_path) is None
 
     def abort_conflict_merge(self, active_merge: ActiveConflictMerge) -> bool:
         """Abort ONLY our own in-progress conflict merge matching `(H, T)`."""
@@ -2615,6 +2610,7 @@ class GitWorktreeSandbox:
         paths_to_scan = sorted({*active_merge.conflict_paths, *wt_dirty, *staged_dirty, *untracked})
 
         # Verify zero leftover/added conflict markers on all touched and conflict files.
+        merge_base = None
         for rel_p in paths_to_scan:
             disk_path = wt / rel_p
             if disk_path.is_symlink() or not disk_path.is_file():
@@ -2650,8 +2646,21 @@ class GitWorktreeSandbox:
                     self._read_blob_text_at_rev(wt, active_merge.target_sha, rel_p),
                     marker_width=marker_width,
                 )
+                inherited = ours_counts | theirs_counts
+                if not resolved_counts <= inherited:
+                    # Both parents may independently add identical lines (e.g. RST headings).
+                    # Count shared base lines only once, allowing either parent's version.
+                    if merge_base is None:
+                        merge_base = self._run_git(
+                            ["merge-base", active_merge.head_sha, active_merge.target_sha], cwd=wt
+                        ).stdout.strip()
+                    base_counts = _count_conflict_marker_lines(
+                        self._read_blob_text_at_rev(wt, merge_base, rel_p),
+                        marker_width=marker_width,
+                    )
+                    inherited |= ours_counts + theirs_counts - base_counts
                 for marker_line, cnt in resolved_counts.items():
-                    if cnt > max(ours_counts[marker_line], theirs_counts[marker_line]):
+                    if cnt > inherited[marker_line]:
                         return ConflictStageResult(
                             ok=False,
                             reason=(

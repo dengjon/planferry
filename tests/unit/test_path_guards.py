@@ -2423,6 +2423,44 @@ def test_conflict_controller_staging_t_to_w_boundary_markers_and_post_commit(
         sandbox.cleanup_worktree(wt)
 
 
+def test_conflict_markers_allow_independent_heading_additions(temp_repo: Path) -> None:
+    """Automatic and manual merges can both inherit new RST title underlines."""
+    branch = "fc/FIX-058-headings"
+    base = "Welcome\n=======\n\nIntroduction\n\nBody\n\nConclusion\n"
+    ours = "Our API\n=======\n\n"
+    theirs = "\nNew API\n=======\n"
+    guide, manual = "docs/guide.rst", "docs/manual.rst"
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name=branch,
+        base_files={guide: base, manual: base},
+        ours_files={guide: ours + base, manual: ours + base.replace("Body", "Ours")},
+        theirs_files={guide: base + theirs, manual: base.replace("Body", "Theirs") + theirs},
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    spec = SpecContract(
+        id="FIX-058",
+        slug="headings",
+        title="Preserve both headings",
+        kind=SpecKind.FIX,
+        allowed_paths=["docs/"],
+    )
+    wt, _ = sandbox.checkout_existing_branch(spec.id, branch, "main")
+    try:
+        active = sandbox.begin_conflict_merge(wt, t_sha, h_sha).active_merge
+        assert active is not None and active.conflict_paths == (manual,)
+        assert (wt / guide).read_text() == ours + base + theirs
+        resolved = ours + base.replace("Body", "Both") + theirs
+        (wt / manual).write_text(resolved + "=======\n")
+        extra = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert not extra.ok and "conflict marker" in extra.reason and manual in extra.reason
+        (wt / manual).write_text(resolved)
+        stage = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert stage.ok, stage.reason
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
 def test_post_commit_invariant_failure_isolates_candidate_without_updating_branch(
     temp_repo: Path,
 ) -> None:
@@ -2619,6 +2657,7 @@ def test_abort_conflict_merge_recovers_after_runner_edits_automerged_and_tracked
         start1 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
         assert start1.status == "conflict" and start1.active_merge is not None
         (wt / "app" / "automerged.py").write_text("AUTO = 999\n", encoding="utf-8")
+        (wt / "app/new.py").write_text("NEW = True\n")
         assert sandbox.abort_conflict_merge(start1.active_merge) is True
         assert _git_cmd(wt, "status", "--porcelain") == ""
         assert (wt / "app" / "automerged.py").read_text(encoding="utf-8") == "AUTO = 0\n"
@@ -2632,10 +2671,26 @@ def test_abort_conflict_merge_recovers_after_runner_edits_automerged_and_tracked
         assert _git_cmd(wt, "status", "--porcelain") == ""
         assert (wt / "app" / "untouched.py").read_text(encoding="utf-8") == "KEEP = 0\n"
 
-        # 3. Clean re-entry succeeds immediately after abort recovery.
+        # 3. A pre-staging failure can leave new files and an escaping symlink.
+        ignored = wt / "__pycache__/keep.pyc"
+        ignored.parent.mkdir()
+        ignored.write_text("preserve")
         start3 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
         assert start3.status == "conflict" and start3.active_merge is not None
+        new_file = wt / "app/new/helper.py"
+        new_file.parent.mkdir()
+        new_file.write_text("NEW = True\n")
+        outside = temp_repo / "outside"
+        outside.write_text("external")
+        link = wt / "app/link"
+        link.symlink_to(outside)
         assert sandbox.abort_conflict_merge(start3.active_merge) is True
+        assert not link.is_symlink() and not new_file.exists()
+        assert outside.read_text() == "external"
+        assert ignored.read_text() == "preserve"
+        retry = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert retry.active_merge is not None
+        assert sandbox.abort_conflict_merge(retry.active_merge)
     finally:
         sandbox.cleanup_worktree(wt)
 
