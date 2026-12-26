@@ -2118,9 +2118,16 @@ def test_probe_merge_tree_nul_hook_disabled_clean_conflict_and_error(
     "reject_case",
     [
         "binary_nul",
+        "binary_utf8_ours_vs_binary_theirs",
+        "binary_utf8_ours_vs_late_nul_theirs",
+        "binary_utf8_ours_vs_non_utf8_theirs",
         "symlink",
         "submodule",
         "gitattributes_binary",
+        "gitattributes_unset_diff",
+        "gitattributes_unset_text",
+        "gitattributes_merge_binary",
+        "gitattributes_unset_merge",
         "gitattributes_lfs",
     ],
 )
@@ -2138,6 +2145,32 @@ def test_begin_conflict_merge_rejects_unsafe_non_text_conflicts(
             base_files={"app/blob.dat": b"a\x00b\n"},
             ours_files={"app/blob.dat": b"a\x00ours\n"},
             theirs_files={"app/blob.dat": b"a\x00theirs\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_binary_theirs":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": "base text\n"},
+            ours_files={"app/blob.dat": "ours utf-8 text\n"},
+            theirs_files={"app/blob.dat": b"\x89PNG\r\n\x1a\n\x00theirs\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_late_nul_theirs":
+        # NUL past Git's 8000-byte binary sniff window still rejected via unmerged stage blobs.
+        padding = "line\n" * 2000
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": f"{padding}base\n"},
+            ours_files={"app/blob.dat": f"{padding}ours\n"},
+            theirs_files={"app/blob.dat": f"{padding}theirs\n".encode() + b"\x00tail\n"},
+        )
+    elif reject_case == "binary_utf8_ours_vs_non_utf8_theirs":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": "base\n"},
+            ours_files={"app/blob.dat": "ours utf-8\n"},
+            theirs_files={"app/blob.dat": b"theirs \x80\xff latin\n"},
         )
     elif reject_case == "symlink":
         t_sha, h_sha = _seed_conflict_branches(
@@ -2193,6 +2226,38 @@ def test_begin_conflict_merge_rejects_unsafe_non_text_conflicts(
             temp_repo,
             branch_name=branch,
             base_files={".gitattributes": "app/attr.txt binary\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_diff":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -diff\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_text":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -text\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_merge_binary":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt merge=binary\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    elif reject_case == "gitattributes_unset_merge":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt -merge\n", "app/attr.txt": "base\n"},
             ours_files={"app/attr.txt": "ours\n"},
             theirs_files={"app/attr.txt": "theirs\n"},
         )

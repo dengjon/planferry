@@ -2149,9 +2149,18 @@ class GitWorktreeSandbox:
     def _read_conflict_attrs(
         self, worktree_path: Path, paths: Sequence[str]
     ) -> tuple[dict[str, int] | None, str]:
-        """Read `.gitattributes` `binary`/`conflict-marker-size` for `paths`."""
+        """Read `.gitattributes` binary/merge/filter/marker attributes for `paths`."""
+        attrs = (
+            "binary",
+            "diff",
+            "merge",
+            "text",
+            "filter",
+            "working-tree-encoding",
+            "conflict-marker-size",
+        )
         proc = self._run_git(
-            ["check-attr", "-z", "binary", "filter", "conflict-marker-size", "--", *paths],
+            ["check-attr", "-z", *attrs, "--", *paths],
             cwd=worktree_path,
             check=False,
         )
@@ -2169,10 +2178,26 @@ class GitWorktreeSandbox:
             p_attrs = by_path.get(p, {})
             if p_attrs.get("binary") == "set":
                 return None, f"Conflict file {p!r} is marked binary in .gitattributes."
+            if p_attrs.get("diff") == "unset":
+                return None, f"Conflict file {p!r} has -diff attribute in .gitattributes."
+            if p_attrs.get("text") == "unset":
+                return None, f"Conflict file {p!r} has -text attribute in .gitattributes."
+            merge_val = p_attrs.get("merge", "unspecified")
+            if merge_val not in {"unspecified", "set", "text"}:
+                return None, (
+                    f"Conflict file {p!r} has non-standard merge attribute "
+                    f"({merge_val!r}) in .gitattributes."
+                )
             filter_val = p_attrs.get("filter", "unspecified")
             if filter_val not in {"unspecified", "unset"}:
                 return None, (
                     f"Conflict file {p!r} has filter attribute ({filter_val!r}) in .gitattributes."
+                )
+            enc_val = p_attrs.get("working-tree-encoding", "unspecified")
+            if enc_val not in {"unspecified", "unset"}:
+                return None, (
+                    f"Conflict file {p!r} has working-tree-encoding ({enc_val!r}) "
+                    "in .gitattributes."
                 )
             raw_width = p_attrs.get("conflict-marker-size", "unspecified")
             if raw_width in {"unspecified", "unset", ""}:
@@ -2190,6 +2215,18 @@ class GitWorktreeSandbox:
                     )
                 widths[p] = width
         return widths, ""
+
+    def _read_blob_bytes(self, worktree_path: Path, oid: str) -> bytes | None:
+        """Read raw bytes of Git blob `oid`, returning `None` if unavailable."""
+        proc = self._run_git(
+            ["cat-file", "blob", oid],
+            cwd=worktree_path,
+            check=False,
+            filesystem_io=True,
+        )
+        if proc.returncode != 0:
+            return None
+        return os.fsencode(proc.stdout)
 
     def _read_blob_text_at_rev(self, worktree_path: Path, rev: str, rel_path: str) -> str:
         """Read UTF-8 text of `rev:rel_path`, returning empty string if absent or binary."""
@@ -2357,6 +2394,10 @@ class GitWorktreeSandbox:
                 reason=f"Merge did not enter expected conflict state: {detail}",
             )
 
+        merge_out = f"{merge_proc.stdout}\n{merge_proc.stderr}"
+        if "Cannot merge binary files" in merge_out or "CONFLICT (binary" in merge_out:
+            return _reject("Unsupported binary merge conflict.")
+
         try:
             unmerged = self._list_unmerged_entries(worktree_path)
         except WorkspaceError as exc:
@@ -2378,6 +2419,16 @@ class GitWorktreeSandbox:
                     f"Conflict path {rel_p!r} involves unsupported Git entry mode(s): "
                     f"{sorted(modes)}."
                 )
+            for stage_num, (_mode, oid) in sorted(unmerged[rel_p].items()):
+                raw_blob = self._read_blob_bytes(worktree_path, oid)
+                if raw_blob is None:
+                    return _reject(f"Failed to read stage {stage_num} blob for {rel_p!r}.")
+                if b"\x00" in raw_blob:
+                    return _reject(f"Binary NUL byte found in stage {stage_num} of {rel_p!r}.")
+                try:
+                    raw_blob.decode("utf-8")
+                except UnicodeDecodeError:
+                    return _reject(f"Non-UTF-8 binary content in stage {stage_num} of {rel_p!r}.")
             disk_path = worktree_path / rel_p
             if disk_path.is_symlink():
                 return _reject(f"Conflict path {rel_p!r} is a symlink.")
