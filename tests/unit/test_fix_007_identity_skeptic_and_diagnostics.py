@@ -277,14 +277,20 @@ def test_emitted_cli_model_flags_match_resolved_identity(tmp_path: Path) -> None
 
     def _fake_codex(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         captured_argvs.append(list(argv))
-        event = {
-            "type": "item.completed",
-            "item": {
-                "type": "agent_message",
-                "text": json.dumps({"summary": "Clean", "findings": []}),
+        events = (
+            {"type": "thread.started", "thread_id": "t-id"},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json.dumps({"summary": "Clean", "findings": []}),
+                },
             },
-        }
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(event) + "\n", stderr="")
+            {"type": "turn.completed"},
+        )
+        stdout = "\n".join(json.dumps(ev) for ev in events) + "\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
     def _fake_agy(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         captured_argvs.append(list(argv))

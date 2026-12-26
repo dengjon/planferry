@@ -32,11 +32,13 @@ from forgecruise.models import (
     ReviewRequest,
     TestIntegrityMode,
 )
+from forgecruise.projections import redact_text
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
 DEFAULT_CODING_TIMEOUT_SEC = 1800
 DEFAULT_REVIEW_TIMEOUT_SEC = 900
+MAX_RUNNER_DIAGNOSTIC_CHARS = 512
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
 MAX_AUTOFIX_FINDINGS_BYTES = 24 * 1024
@@ -74,8 +76,76 @@ RUNNER_PROXY_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
+def bound_runner_diagnostic(
+    text: str,
+    *,
+    max_chars: int = MAX_RUNNER_DIAGNOSTIC_CHARS,
+) -> str:
+    """Redact secrets first and bound diagnostic text to at most `max_chars` characters."""
+    if max_chars <= 0:
+        return ""
+    cleaned = redact_text(text).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    marker_reserve = len(f"\n... [truncated {len(cleaned)} chars] ...\n")
+    if max_chars <= marker_reserve + 16:
+        return cleaned[-max_chars:]
+    content_budget = max_chars - marker_reserve
+    head_budget = int(content_budget * 0.2)
+    head = cleaned[:head_budget]
+    last_nl = head.rfind("\n")
+    if last_nl > 0:
+        head = head[:last_nl]
+    tail_budget = content_budget - len(head)
+    tail = cleaned[-tail_budget:] if tail_budget > 0 else ""
+    if tail and len(cleaned) > len(head) + len(tail):
+        first_nl = tail.find("\n")
+        if 0 <= first_nl < len(tail) - 1:
+            tail = tail[first_nl + 1 :]
+    omitted = max(0, len(cleaned) - len(head) - len(tail))
+    marker = f"\n... [truncated {omitted} chars] ...\n"
+    combined = f"{head}{marker}{tail}" if head else f"{marker.lstrip()}{tail}"
+    if len(combined) > max_chars:
+        return combined[-max_chars:]
+    return combined
+
+
+def format_runner_error_message(
+    prefix: str,
+    detail: str = "",
+    *,
+    max_chars: int = MAX_RUNNER_DIAGNOSTIC_CHARS,
+) -> str:
+    """Compose a redacted runner error message bounded to `<= max_chars` including `prefix`."""
+    if max_chars <= 0:
+        return ""
+    clean_prefix = redact_text(prefix)
+    clean_detail = redact_text(detail).strip()
+    if not clean_detail:
+        return bound_runner_diagnostic(clean_prefix, max_chars=max_chars)
+    if len(clean_prefix) + len(clean_detail) <= max_chars:
+        return f"{clean_prefix}{clean_detail}"
+    if len(clean_prefix) >= max_chars:
+        return bound_runner_diagnostic(clean_prefix, max_chars=max_chars)
+    detail_budget = max_chars - len(clean_prefix)
+    bounded_detail = bound_runner_diagnostic(clean_detail, max_chars=detail_budget)
+    combined = f"{clean_prefix}{bounded_detail}"
+    if len(combined) > max_chars:
+        return combined[:max_chars]
+    return combined
+
+
 class RunnerExecutionError(RuntimeError):
     """Raised when an LLM runner invocation fails or emits an unparseable response."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(
+            bound_runner_diagnostic(str(message), max_chars=MAX_RUNNER_DIAGNOSTIC_CHARS)
+        )
+
+
+class RunnerPolicyRefusalError(RunnerExecutionError):
+    """Terminal provider policy/safety refusal (non-retryable, non-failover)."""
 
 
 class RunnerAvailabilityError(RunnerExecutionError):
@@ -117,6 +187,316 @@ class RunnerUnavailableError(RunnerAvailabilityError):
 
 class TransientRunnerError(RunnerExecutionError):
     """Network or service failure eligible for retry during read-only review."""
+
+
+_POLICY_REFUSAL_CODES: frozenset[str] = frozenset(
+    {
+        "content_policy_violation",
+        "policy_violation",
+        "policy_refusal",
+        "safety_violation",
+        "safety_refusal",
+        "safety_block",
+        "safety",
+        "content_filter",
+        "refusal",
+        "model_refusal",
+        "moderation_blocked",
+        "prohibited_content",
+        "usage_policy_violation",
+        "blocked_by_policy",
+        "recitation",
+        "blocklist",
+        "spii",
+    }
+)
+_POLICY_REFUSAL_STATUSES: frozenset[str] = frozenset(
+    {
+        "refused",
+        "policy_refusal",
+        "policy_refused",
+        "safety_blocked",
+        "blocked_by_policy",
+        "content_filtered",
+    }
+)
+_PROVIDER_ERROR_OBJECT_KEYS: frozenset[str] = frozenset(
+    {
+        "error",
+        "code",
+        "error_code",
+        "type",
+        "message",
+        "status",
+        "reason",
+        "subcode",
+        "details",
+        "param",
+        "request_id",
+        "requestId",
+        "finished_reason",
+        "finish_reason",
+        "stop_reason",
+        "block_reason",
+        "blockReason",
+        "refusal_reason",
+        "prompt_feedback",
+        "promptFeedback",
+        "event",
+        "policy_refusal",
+        "refused",
+    }
+)
+_NON_ERROR_PROVIDER_TYPES: frozenset[str] = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "message",
+        "agent_message",
+        "assistant_message",
+        "result",
+        "reasoning",
+        "command_execution",
+        "tool_call",
+        "tool_result",
+        "function_call",
+        "function_call_output",
+        "mcp_tool_call",
+        "file_change",
+        "web_search",
+        "todo_list",
+    }
+)
+
+
+def normalize_provider_code(raw: Any) -> str:
+    """Normalize a structured provider code/reason/status token for exact allowlist matching."""
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[\s-]+", "_", raw.strip().lower())
+
+
+def is_policy_refusal_code(code: str | None) -> bool:
+    """Return True strictly when `code` matches an explicit provider policy refusal token."""
+    return normalize_provider_code(code) in _POLICY_REFUSAL_CODES
+
+
+def is_policy_refusal_status(status: str | None) -> bool:
+    """Return True strictly when `status` matches an explicit terminal policy refusal status."""
+    return normalize_provider_code(status) in _POLICY_REFUSAL_STATUSES
+
+
+def _extract_error_dict_message(err: Any) -> str:
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+        ref = err.get("refusal")
+        if isinstance(ref, str) and ref.strip():
+            return ref.strip()
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    return ""
+
+
+def _extract_refusal_code_from_error_dict(err: dict[str, Any]) -> str | None:
+    for field in (
+        "code",
+        "error_code",
+        "type",
+        "reason",
+        "subcode",
+        "finished_reason",
+        "finish_reason",
+        "stop_reason",
+        "block_reason",
+        "blockReason",
+        "refusal_reason",
+    ):
+        val = err.get(field)
+        if is_policy_refusal_code(val):
+            return normalize_provider_code(val)
+    if is_policy_refusal_status(err.get("status")):
+        return normalize_provider_code(err.get("status"))
+    details = err.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            for field in ("reason", "code", "type", "block_reason", "blockReason"):
+                val = item.get(field)
+                if is_policy_refusal_code(val):
+                    return normalize_provider_code(val)
+    if err.get("policy_refusal") is True or err.get("refused") is True:
+        return "policy_refusal"
+    return None
+
+
+def extract_provider_refusal_metadata(
+    obj: dict[str, Any],
+    *,
+    allow_error_fields: bool = False,
+) -> tuple[str, str] | None:
+    """Extract explicit terminal `(refusal_code, detail)` from structured provider metadata.
+
+    Never inspects free-form prose or stderr phrases; checks only structured finish/block/status
+    fields and narrowly structured error objects.
+    """
+    refusal_code: str | None = None
+
+    for field in (
+        "finished_reason",
+        "finish_reason",
+        "stop_reason",
+        "block_reason",
+        "blockReason",
+        "refusal_reason",
+    ):
+        val = obj.get(field)
+        if is_policy_refusal_code(val):
+            refusal_code = normalize_provider_code(val)
+            break
+
+    if refusal_code is None:
+        for fb_key in ("prompt_feedback", "promptFeedback"):
+            fb = obj.get(fb_key)
+            if isinstance(fb, dict):
+                for field in ("block_reason", "blockReason", "reason"):
+                    val = fb.get(field)
+                    if is_policy_refusal_code(val):
+                        refusal_code = normalize_provider_code(val)
+                        break
+            if refusal_code is not None:
+                break
+
+    if refusal_code is None and is_policy_refusal_status(obj.get("status")):
+        refusal_code = normalize_provider_code(obj.get("status"))
+
+    err = obj.get("error")
+    if refusal_code is None and isinstance(err, dict):
+        refusal_code = _extract_refusal_code_from_error_dict(err)
+
+    if refusal_code is None and allow_error_fields:
+        for field in ("code", "error_code", "reason", "subcode", "type"):
+            val = obj.get(field)
+            if is_policy_refusal_code(val):
+                refusal_code = normalize_provider_code(val)
+                break
+        if refusal_code is None:
+            details = obj.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if not isinstance(item, dict):
+                        continue
+                    for field in ("reason", "code", "type", "block_reason", "blockReason"):
+                        val = item.get(field)
+                        if is_policy_refusal_code(val):
+                            refusal_code = normalize_provider_code(val)
+                            break
+                    if refusal_code is not None:
+                        break
+        if refusal_code is None and (
+            obj.get("policy_refusal") is True or obj.get("refused") is True
+        ):
+            refusal_code = "policy_refusal"
+
+    if refusal_code is None:
+        return None
+
+    msg = _extract_error_dict_message(err)
+    if not msg:
+        raw_msg = obj.get("message")
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            msg = raw_msg.strip()
+    if not msg:
+        msg = refusal_code
+    elif refusal_code not in msg.lower():
+        msg = f"[{refusal_code}] {msg}"
+    return refusal_code, msg
+
+
+def parse_validated_provider_error_object(
+    raw_text: str,
+) -> tuple[str | None, str, bool] | None:
+    """Narrowly validate a standalone JSON provider error object.
+
+    Returns `(error_code, formatted_detail, is_policy_refusal)` only when `raw_text` is a
+    strictly-shaped provider error JSON object (never prose, review JSON, or tool payloads).
+    """
+    stripped = raw_text.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not parsed:
+        return None
+    if not set(parsed.keys()).issubset(_PROVIDER_ERROR_OBJECT_KEYS):
+        return None
+
+    raw_event = parsed.get("event")
+    if raw_event is not None and str(raw_event).strip().lower() != "error":
+        return None
+    raw_type = parsed.get("type")
+    if raw_type is not None and str(raw_type).strip().lower() in _NON_ERROR_PROVIDER_TYPES:
+        return None
+
+    status_norm = str(parsed.get("status") or "").strip().upper()
+    has_error_signal = any(
+        parsed.get(k) is not None
+        for k in (
+            "error",
+            "code",
+            "error_code",
+            "reason",
+            "finished_reason",
+            "finish_reason",
+            "stop_reason",
+            "block_reason",
+            "blockReason",
+            "refusal_reason",
+            "prompt_feedback",
+            "promptFeedback",
+            "policy_refusal",
+            "refused",
+        )
+    ) or (bool(status_norm) and status_norm != "SUCCESS")
+    if not has_error_signal:
+        return None
+
+    refusal = extract_provider_refusal_metadata(parsed, allow_error_fields=True)
+    if refusal is not None:
+        ref_code, ref_detail = refusal
+        return ref_code, ref_detail, True
+
+    err = parsed.get("error")
+    err_code: str | None = None
+    err_msg = _extract_error_dict_message(err)
+    if isinstance(err, dict):
+        raw_code = err.get("code") or err.get("type") or err.get("reason")
+        if isinstance(raw_code, str) and raw_code.strip():
+            err_code = raw_code.strip()
+    if err_code is None:
+        raw_code = parsed.get("error_code") or parsed.get("code") or parsed.get("type")
+        if isinstance(raw_code, str) and raw_code.strip():
+            err_code = raw_code.strip()
+    if not err_msg:
+        raw_msg = parsed.get("message")
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            err_msg = raw_msg.strip()
+    if not err_msg:
+        err_msg = err_code or status_norm or "provider error"
+    formatted = (
+        f"[{err_code}] {err_msg}"
+        if (err_code and err_code.lower() not in err_msg.lower())
+        else err_msg
+    )
+    return err_code, formatted, False
 
 
 _DETERMINISTIC_PROTOCOL_RE = re.compile(
@@ -303,10 +683,19 @@ def is_transient_runner_error(detail: str) -> bool:
     return _is_transient_signal(lowered, norm_code="")
 
 
-def invocation_error(message: str, *, code: str | None = None) -> RunnerExecutionError:
+def invocation_error(
+    message: str,
+    *,
+    code: str | None = None,
+    raw_detail: str | None = None,
+) -> RunnerExecutionError:
     """Classify a runner failure message/code by strict precedence without false positives."""
-    norm_code = (code or "").strip().lower()
-    lowered = message.lower()
+    norm_code = normalize_provider_code(code)
+    classify_source = raw_detail if raw_detail is not None else message
+    lowered = classify_source.lower()
+
+    if is_policy_refusal_code(norm_code):
+        return RunnerPolicyRefusalError(message)
 
     if is_deterministic_protocol_error(lowered, code=norm_code):
         return RunnerExecutionError(message)
@@ -373,10 +762,13 @@ def classify_spawn_os_error(
             is_executable_missing_or_unexecutable(executable)
         ):
             return RunnerUnavailableError(
-                f"{label} binary unavailable ({executable!r}): {exc}",
+                format_runner_error_message(
+                    f"{label} binary unavailable ({executable!r}): ",
+                    str(exc),
+                ),
                 reason_code="binary_missing",
             )
-    return RunnerExecutionError(f"{label} failed to spawn: {exc}")
+    return RunnerExecutionError(format_runner_error_message(f"{label} failed to spawn: ", str(exc)))
 
 
 class RunnerTimeoutError(RunnerExecutionError):
@@ -393,7 +785,11 @@ class RunnerTimeoutError(RunnerExecutionError):
         super().__init__(message)
         self.timeout_sec = timeout_sec
         self.elapsed_ms = elapsed_ms
-        self.partial_output = partial_output
+        self.partial_output = (
+            bound_runner_diagnostic(partial_output, max_chars=MAX_RUNNER_DIAGNOSTIC_CHARS)
+            if partial_output
+            else ""
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -595,39 +991,148 @@ def _decode_stream_excerpt(raw: str | bytes | None) -> str:
     return raw.strip()
 
 
+_SAFE_PARTIAL_CONTENT_NON_TEXT_TYPES: frozenset[str] = frozenset(
+    {"reasoning", "thinking", "tool_use", "tool_call", "tool_result", "refusal"}
+)
+_SAFE_PARTIAL_ASSISTANT_TYPES: frozenset[str] = frozenset(
+    {"", "agent_message", "assistant_message", "message"}
+)
+_SAFE_PARTIAL_NON_ASSISTANT_ROLES: frozenset[str] = frozenset(
+    {"user", "system", "developer", "tool"}
+)
+
+
+def _extract_safe_partial_blocks(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype in _SAFE_PARTIAL_CONTENT_NON_TEXT_TYPES:
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            parts.append(text.strip())
+    return "\n".join(parts).strip()
+
+
+def is_raw_json_stream(raw: str | bytes | None) -> bool:
+    """Return True when `raw` appears to be a JSON/JSONL/NDJSON protocol stream."""
+    decoded = _decode_stream_excerpt(raw)
+    if not decoded:
+        return False
+    for raw_line in decoded.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        return line.startswith("{")
+    return False
+
+
+def extract_safe_partial_text(raw: str | bytes | None) -> str:
+    """Extract safe non-stream partial evidence from stdout/stderr without raw-stream fallback."""
+    decoded = _decode_stream_excerpt(raw)
+    if not decoded:
+        return ""
+
+    saw_json_stream = False
+    safe_assistant_parts: list[str] = []
+    plain_lines: list[str] = []
+
+    for raw_line in decoded.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            saw_json_stream = True
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+
+            # Antigravity terminal result envelope or step_update assistant delta
+            ev_name = str(obj.get("event") or "").strip().lower()
+            if ev_name == "result" and isinstance(obj.get("result"), dict):
+                resp = obj["result"].get("response")
+                if isinstance(resp, str) and resp.strip():
+                    safe_assistant_parts.append(resp.strip())
+                continue
+            if ev_name == "step_update" and isinstance(obj.get("step_update"), dict):
+                su = obj["step_update"]
+                step_type = str(su.get("step_type") or "").strip().lower()
+                if step_type in {"", "agent_response", "assistant_message", "message"}:
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta.strip():
+                        safe_assistant_parts.append(delta.strip())
+                continue
+            if "event" not in obj and "status" in obj:
+                resp = obj.get("response")
+                if isinstance(resp, str) and resp.strip():
+                    safe_assistant_parts.append(resp.strip())
+                continue
+
+            # Codex assistant item / message
+            ev_type = str(obj.get("type") or "").strip().lower()
+            ev_role = str(obj.get("role") or "").strip().lower()
+            if ev_role in _SAFE_PARTIAL_NON_ASSISTANT_ROLES:
+                continue
+            item = obj.get("item")
+            if ev_type == "item.completed" and isinstance(item, dict):
+                item_type = str(item.get("type") or "").strip().lower()
+                item_role = str(item.get("role") or "").strip().lower()
+                if (
+                    item_type in _SAFE_PARTIAL_ASSISTANT_TYPES
+                    and item_role not in _SAFE_PARTIAL_NON_ASSISTANT_ROLES
+                ):
+                    text_val = item.get("text")
+                    if isinstance(text_val, str) and text_val.strip():
+                        safe_assistant_parts.append(text_val.strip())
+                    else:
+                        blocks = _extract_safe_partial_blocks(item.get("content"))
+                        if blocks:
+                            safe_assistant_parts.append(blocks)
+                continue
+            if ev_type in {"message", "agent_message", "assistant_message"}:
+                text_val = obj.get("text") or obj.get("message")
+                if isinstance(text_val, str) and text_val.strip():
+                    safe_assistant_parts.append(text_val.strip())
+                else:
+                    blocks = _extract_safe_partial_blocks(obj.get("content"))
+                    if blocks:
+                        safe_assistant_parts.append(blocks)
+            continue
+
+        if not saw_json_stream:
+            plain_lines.append(line)
+
+    if saw_json_stream:
+        return "\n".join(safe_assistant_parts).strip()
+    return "\n".join(plain_lines).strip()
+
+
 def format_timeout_partial_output(
     stdout: str | bytes | None,
     stderr: str | bytes | None,
     *,
-    max_chars: int = 2400,
+    max_chars: int = MAX_RUNNER_DIAGNOSTIC_CHARS,
 ) -> str:
-    """Format bounded head+tail stdout/stderr partial output captured before a runner timeout."""
+    """Format sanitized, redacted, bounded partial output captured before a runner timeout."""
     parts = [
-        text for text in (_decode_stream_excerpt(stdout), _decode_stream_excerpt(stderr)) if text
+        text
+        for text in (
+            extract_safe_partial_text(stdout),
+            extract_safe_partial_text(stderr),
+        )
+        if text
     ]
     combined = "\n".join(parts).strip()
-    if len(combined) <= max_chars:
-        return combined
-    if max_chars <= 0:
+    if not combined:
         return ""
-    marker_reserve = 36
-    if max_chars <= marker_reserve + 16:
-        return combined[-max_chars:]
-    content_budget = max_chars - marker_reserve
-    head_budget = int(content_budget * 0.2)
-    head = combined[:head_budget]
-    last_nl = head.rfind("\n")
-    if last_nl > 0:
-        head = head[:last_nl]
-    tail_budget = content_budget - len(head)
-    tail = combined[-tail_budget:] if tail_budget > 0 else ""
-    if tail and len(combined) > len(head) + len(tail):
-        first_nl = tail.find("\n")
-        if 0 <= first_nl < len(tail) - 1:
-            tail = tail[first_nl + 1 :]
-    omitted = max(0, len(combined) - len(head) - len(tail))
-    marker = f"\n... [truncated {omitted} chars] ...\n"
-    return f"{head}{marker}{tail}" if head else f"{marker.lstrip()}{tail}"
+    return bound_runner_diagnostic(combined, max_chars=max_chars)
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
@@ -1958,6 +2463,7 @@ def _parse_code_anchor(raw: Any, *, field_name: str = "anchor") -> CodeAnchor:
     quote = raw.get("quote")
     if not isinstance(quote, str) or not quote.strip():
         raise RunnerExecutionError(f"Invalid {field_name}.quote: expected non-empty string")
+    val_err: str | None = None
     try:
         return CodeAnchor(
             side=side,
@@ -1967,7 +2473,8 @@ def _parse_code_anchor(raw: Any, *, field_name: str = "anchor") -> CodeAnchor:
             quote=quote,
         )
     except ValidationError as exc:
-        raise RunnerExecutionError(f"Invalid {field_name}: {exc}") from exc
+        val_err = str(exc)
+    raise RunnerExecutionError(format_runner_error_message(f"Invalid {field_name}: ", val_err))
 
 
 def extract_resolved_finding_ids(data: dict[str, Any]) -> list[str]:
@@ -2083,10 +2590,13 @@ def verdicts_from_structured(
     data: dict[str, Any],
 ) -> tuple[str, list[FindingVerificationVerdict]]:
     """Convert structured skeptic verification JSON mapping into validated verdict models."""
+    valid = True
     try:
         batch = _SkepticResponse.model_validate(data)
-    except ValidationError as exc:
-        raise RunnerExecutionError("Malformed skeptic verification JSON") from exc
+    except ValidationError:
+        valid = False
+    if not valid:
+        raise RunnerExecutionError("Malformed skeptic verification JSON")
 
     verdicts: list[FindingVerificationVerdict] = []
     for item in batch.verdicts:

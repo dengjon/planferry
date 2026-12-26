@@ -24,7 +24,6 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
 )
-from forgecruise.projections import redact_text
 from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
@@ -33,21 +32,27 @@ from forgecruise.runners._protocol import (
     RUNNER_PROXY_ENV_KEYS,
     SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
+    RunnerPolicyRefusalError,
     RunnerTimeoutError,
     RunnerUnavailableError,
     SubprocessFn,
+    bound_runner_diagnostic,
     build_coding_prompt,
     build_review_prompt,
     classify_spawn_os_error,
+    extract_provider_refusal_metadata,
     extract_review_incomplete_reason,
     findings_from_structured,
+    format_runner_error_message,
     format_timeout_partial_output,
     invocation_error,
     is_executable_missing_or_unexecutable,
+    is_raw_json_stream,
     ledger_resolutions_from_structured,
     parse_ledger_audit_result,
     parse_review_verdict,
     parse_skeptic_verdict_result,
+    parse_validated_provider_error_object,
     review_json_schema_for_mode,
     verdicts_from_structured,
     write_toolless_review_patch,
@@ -122,6 +127,26 @@ def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
     result_obj = parsed_terminal.get("result")
     if parsed_terminal.get("event") == "result" and isinstance(result_obj, dict):
         return result_obj
+    return None
+
+
+def _extract_agy_terminal_error_event(raw_stdout: str) -> dict[str, Any] | None:
+    """Return the final non-empty NDJSON line when it is an explicit `{"event": "error"}` dict."""
+    stripped = raw_stdout.strip()
+    if not stripped:
+        return None
+    non_empty_lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return None
+    terminal_line = non_empty_lines[-1]
+    if not terminal_line.startswith("{"):
+        return None
+    try:
+        parsed: Any = json.loads(terminal_line)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict) and str(parsed.get("event") or "").strip().lower() == "error":
+        return parsed
     return None
 
 
@@ -268,6 +293,9 @@ class AntigravityRunner:
             if effective_stop is not None and effective_stop.is_set():
                 raise RunnerExecutionError("agy cancelled by stop_event")
             start = time.monotonic()
+            proc: subprocess.CompletedProcess[str] | None = None
+            timeout_err: RunnerTimeoutError | None = None
+            spawn_err: RunnerExecutionError | None = None
             try:
                 proc = self._runner_fn(
                     argv,
@@ -282,22 +310,29 @@ class AntigravityRunner:
             except subprocess.TimeoutExpired as exc:
                 elapsed_ms = int((time.monotonic() - start) * 1000)
                 partial = format_timeout_partial_output(exc.stdout, exc.stderr)
-                raise RunnerTimeoutError(
+                timeout_err = RunnerTimeoutError(
                     f"agy timed out after {timeout_sec}s",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
-                ) from exc
+                )
             except (FileNotFoundError, PermissionError) as exc:
-                raise classify_spawn_os_error(
+                spawn_err = classify_spawn_os_error(
                     exc, executable=executable, cwd=cwd, label="agy"
-                ) from exc
+                )
+            if timeout_err is not None:
+                raise timeout_err
+            if spawn_err is not None:
+                raise spawn_err
+            assert proc is not None
             elapsed_ms = int((time.monotonic() - start) * 1000)
             returncode = proc.returncode
             stdout = proc.stdout
             stderr = proc.stderr
         else:
             from_bounded = True
+            bounded = None
+            spawn_err_bounded: RunnerExecutionError | None = None
             try:
                 bounded = run_subprocess_bounded(
                     argv,
@@ -308,9 +343,12 @@ class AntigravityRunner:
                     stdin_text=stdin_payload,
                 )
             except (FileNotFoundError, PermissionError) as exc:
-                raise classify_spawn_os_error(
+                spawn_err_bounded = classify_spawn_os_error(
                     exc, executable=executable, cwd=cwd, label="agy"
-                ) from exc
+                )
+            if spawn_err_bounded is not None:
+                raise spawn_err_bounded
+            assert bounded is not None
             if bounded.timed_out:
                 partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
                 raise RunnerTimeoutError(
@@ -327,10 +365,20 @@ class AntigravityRunner:
             stderr = bounded.stderr
 
         envelope = _extract_agy_envelope(stdout)
+        terminal_err_event = (
+            None if envelope is not None else _extract_agy_terminal_error_event(stdout)
+        )
         envelope_response = (
             str(envelope.get("response") or "").strip() if envelope is not None else ""
         )
-        partial = envelope_response or format_timeout_partial_output(stdout, stderr)
+
+        def _safe_timeout_partial() -> str:
+            if envelope_response:
+                return bound_runner_diagnostic(envelope_response)
+            extracted = format_timeout_partial_output(stdout, stderr)
+            if extracted:
+                return extracted
+            return _AGY_PRINT_TIMEOUT_EMPTY_PARTIAL
 
         def _extract_envelope_error(env_obj: dict[str, Any] | None) -> tuple[str | None, str]:
             if env_obj is None:
@@ -339,7 +387,7 @@ class AntigravityRunner:
             code: str | None = None
             msg = ""
             if isinstance(raw_err, dict):
-                raw_code = raw_err.get("code") or raw_err.get("type")
+                raw_code = raw_err.get("code") or raw_err.get("type") or raw_err.get("reason")
                 if isinstance(raw_code, str) and raw_code.strip():
                     code = raw_code.strip()
                 raw_msg = raw_err.get("message")
@@ -351,57 +399,130 @@ class AntigravityRunner:
                 raw_code = env_obj.get("error_code") or env_obj.get("code")
                 if isinstance(raw_code, str) and raw_code.strip():
                     code = raw_code.strip()
+            if not msg:
+                raw_msg = env_obj.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    msg = raw_msg.strip()
             return code, msg
 
+        stderr_clean = stderr.strip()
+        stdout_clean = stdout.strip()
+        safe_stderr = (
+            stderr_clean if (stderr_clean and not is_raw_json_stream(stderr_clean)) else ""
+        )
+        safe_stdout = (
+            stdout_clean if (stdout_clean and not is_raw_json_stream(stdout_clean)) else ""
+        )
+
         if returncode != 0:
-            stderr_clean = stderr.strip()
             if (
                 from_bounded
                 and ("FileNotFoundError" in stderr_clean or "PermissionError" in stderr_clean)
                 and is_executable_missing_or_unexecutable(executable)
                 and (cwd is None or Path(cwd).is_dir())
             ):
-                err_detail = stderr_clean or f"exit {returncode}"
+                err_detail = safe_stderr or f"exit {returncode}"
                 raise RunnerUnavailableError(
-                    f"agy binary unavailable ({executable!r}): {err_detail}",
+                    format_runner_error_message(
+                        f"agy binary unavailable ({executable!r}): ",
+                        err_detail,
+                    ),
                     reason_code="binary_missing",
                 )
-            err_code, err_msg = _extract_envelope_error(envelope)
-            detail = err_msg or stderr_clean or stdout.strip() or f"exit {returncode}"
+            err_code, err_msg = _extract_envelope_error(envelope or terminal_err_event)
+            detail = err_msg or safe_stderr or safe_stdout
             if _is_agy_print_timeout(detail, envelope):
+                timeout_msg = format_runner_error_message(
+                    "agy timed out: ",
+                    detail or "agy print_timeout",
+                )
                 raise RunnerTimeoutError(
-                    f"agy timed out: {detail}",
+                    timeout_msg,
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
-                    partial_output=partial,
+                    partial_output=_safe_timeout_partial(),
                 )
-            raise invocation_error(f"agy failed: {detail}", code=err_code)
+            refusal_source = envelope if envelope is not None else terminal_err_event
+            if refusal_source is not None:
+                refusal = extract_provider_refusal_metadata(refusal_source, allow_error_fields=True)
+                if refusal is not None:
+                    _ref_code, ref_msg = refusal
+                    raise RunnerPolicyRefusalError(
+                        format_runner_error_message("agy failed: ", ref_msg)
+                    )
+            else:
+                for candidate in (stderr_clean, stdout_clean):
+                    validated = parse_validated_provider_error_object(candidate)
+                    if validated is not None:
+                        v_code, v_detail, v_refusal = validated
+                        msg = format_runner_error_message("agy failed: ", v_detail)
+                        if v_refusal:
+                            raise RunnerPolicyRefusalError(msg)
+                        raise invocation_error(msg, code=v_code, raw_detail=v_detail)
+
+            if not detail:
+                if is_raw_json_stream(stdout_clean) or is_raw_json_stream(stderr_clean):
+                    detail = f"exit {returncode} (no error detail in stream)"
+                else:
+                    detail = f"exit {returncode}"
+            raise invocation_error(
+                format_runner_error_message("agy failed: ", detail),
+                code=err_code,
+                raw_detail=detail,
+            )
+
         if envelope is None:
-            detail = stderr.strip() or stdout.strip() or "no terminal result event emitted"
+            if terminal_err_event is not None:
+                refusal = extract_provider_refusal_metadata(
+                    terminal_err_event, allow_error_fields=True
+                )
+                if refusal is not None:
+                    _ref_code, ref_msg = refusal
+                    raise RunnerPolicyRefusalError(
+                        format_runner_error_message("agy refused request: ", ref_msg)
+                    )
+            _term_code, term_msg = _extract_envelope_error(terminal_err_event)
+            detail = term_msg or safe_stderr or safe_stdout or "no terminal result event emitted"
             if _is_agy_print_timeout(detail):
                 raise RunnerTimeoutError(
-                    f"agy timed out: {detail}",
+                    format_runner_error_message("agy timed out: ", detail),
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
-                    partial_output=partial,
+                    partial_output=_safe_timeout_partial(),
                 )
-            raise RunnerExecutionError(f"agy exited without a terminal result event: {detail}")
+            raise RunnerExecutionError(
+                format_runner_error_message(
+                    "agy exited without a terminal result event: ",
+                    detail,
+                )
+            )
+
         status_val = str(envelope.get("status") or "").strip().upper()
         if status_val and status_val != "SUCCESS":
             err_code, err_msg = _extract_envelope_error(envelope)
             err_detail = err_msg or f"Unknown Antigravity CLI {status_val} error"
             if _is_agy_print_timeout(err_detail, envelope):
                 raise RunnerTimeoutError(
-                    f"agy timed out: {err_detail}",
+                    format_runner_error_message("agy timed out: ", err_detail),
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
-                    partial_output=partial,
+                    partial_output=_safe_timeout_partial(),
                 )
-            raise invocation_error(f"agy returned {status_val} status: {err_detail}", code=err_code)
+            refusal = extract_provider_refusal_metadata(envelope, allow_error_fields=True)
+            if refusal is not None:
+                _ref_code, ref_msg = refusal
+                raise RunnerPolicyRefusalError(
+                    format_runner_error_message(f"agy returned {status_val} status: ", ref_msg)
+                )
+            raise invocation_error(
+                format_runner_error_message(f"agy returned {status_val} status: ", err_detail),
+                code=err_code,
+                raw_detail=err_detail,
+            )
+
         if _is_agy_print_timeout("", envelope):
             if envelope_response:
-                clean_response = redact_text(envelope_response)
-                timeout_partial = format_timeout_partial_output(clean_response, None)
+                timeout_partial = bound_runner_diagnostic(envelope_response)
             else:
                 timeout_partial = _AGY_PRINT_TIMEOUT_EMPTY_PARTIAL
             raise RunnerTimeoutError(
@@ -410,6 +531,14 @@ class AntigravityRunner:
                 elapsed_ms=elapsed_ms,
                 partial_output=timeout_partial,
             )
+
+        refusal = extract_provider_refusal_metadata(envelope, allow_error_fields=False)
+        if refusal is not None:
+            _ref_code, ref_msg = refusal
+            raise RunnerPolicyRefusalError(
+                format_runner_error_message("agy refused request: ", ref_msg)
+            )
+
         return envelope, stdout, elapsed_ms
 
     def run_coding(
@@ -603,4 +732,5 @@ __all__ = [
     "REVIEW_JSON_SCHEMA",
     "SKEPTIC_VERIFY_JSON_SCHEMA",
     "AntigravityRunner",
+    "RunnerPolicyRefusalError",
 ]
