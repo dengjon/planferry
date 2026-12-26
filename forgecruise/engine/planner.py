@@ -27,6 +27,7 @@ from forgecruise.engine._planner_rules import (
     rotate_promotion_candidates,
 )
 from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine.promotion import find_missing_prior_promotion_evidence
 from forgecruise.models import (
     ControlIntent,
     HandoffEnvelope,
@@ -366,6 +367,18 @@ class WorkPlanner:
                     )
                     continue
             plan = executable[cand.id]
+            if (
+                cand.is_promotion
+                and cand.promote_from
+                and plan.action in {"promotion", RESUME_AFTER_BOUNDARY_APPROVAL}
+                and (
+                    missing_reason := find_missing_prior_promotion_evidence(
+                        self.runtime, cand.promote_from, cand.target_branch, specs
+                    )
+                )
+            ):
+                deferred.append((cand.id, missing_reason))
+                continue
             if plan.action == "promotion" and not drained(cand, specs):
                 continue
             selected.append(plan)
