@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import shutil
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from forgecruise.engine._helpers import (
     _excerpt,
@@ -156,65 +154,6 @@ def check_freshness_mergeability(
     return False, [], probe.error or "git merge-tree failed"
 
 
-def _detached_trial_merge_against_sha(
-    runtime: EngineRuntime,
-    head_sha: str,
-    target_sha: str,
-    target_branch: str,
-    verify_cmd: str,
-    *,
-    stop_event: threading.Event | None = None,
-) -> CommandExecutionResult:
-    base_dir = (
-        (runtime.sandbox.state_dir or runtime.sandbox.worktrees_root.parent)
-        if isinstance(runtime.sandbox, GitWorktreeSandbox)
-        else runtime.repo_root / ".forgecruise" / "state"
-    )
-    scratch = base_dir / "trial-merge-scratch" / uuid4().hex
-    scratch.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with runtime.repo_locks.git_admin():
-            runtime.run_target_git(
-                ["worktree", "add", "--detach", "--", str(scratch), head_sha], check=True
-            )
-        proc = runtime.run_target_git(
-            [
-                "-c",
-                "user.name=ForgeCruise Agent",
-                "-c",
-                "user.email=agent@forgecruise.local",
-                "merge",
-                "--no-ff",
-                "--no-edit",
-                target_sha,
-            ],
-            cwd=scratch,
-            check=False,
-        )
-        if proc.returncode != 0:
-            runtime.run_target_git(["merge", "--abort"], cwd=scratch, check=False)
-            detail = proc.stderr.strip() or proc.stdout.strip()
-            return CommandExecutionResult(
-                command=verify_cmd,
-                exit_code=1,
-                stdout=proc.stdout,
-                stderr=f"Trial merge with {target_branch!r} failed: {detail}",
-                duration_ms=0,
-            )
-        return call_with_optional_stop_event(
-            runtime.sandbox.run_verify, scratch, verify_cmd, stop_event=stop_event
-        )
-    finally:
-        with runtime.repo_locks.git_admin():
-            if scratch.exists():
-                rm = runtime.run_target_git(
-                    ["worktree", "remove", "--force", str(scratch)], check=False
-                )
-                if rm.returncode != 0 and scratch.exists():
-                    shutil.rmtree(scratch, ignore_errors=True)
-            runtime.run_target_git(["worktree", "prune"], check=False)
-
-
 def _execute_scratch_trial_merge(
     runtime: EngineRuntime,
     spec: SpecContract,
@@ -229,9 +168,13 @@ def _execute_scratch_trial_merge(
     sandbox_sha: str | None = None
     with contextlib.suppress(WorkspaceError):
         sandbox_sha = runtime.sandbox.resolve_branch_sha(spec.target_branch)
-    if isinstance(runtime.host, LocalGitAdapter) and sandbox_sha != cur_target_sha and head_sha:
-        return _detached_trial_merge_against_sha(
-            runtime,
+    if (
+        isinstance(runtime.host, LocalGitAdapter)
+        and isinstance(runtime.sandbox, GitWorktreeSandbox)
+        and sandbox_sha != cur_target_sha
+        and head_sha
+    ):
+        return runtime.sandbox.run_detached_trial_merge_verify(
             head_sha,
             cur_target_sha,
             spec.target_branch,

@@ -16,9 +16,10 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -123,38 +124,14 @@ class MergeTreeProbeResult:
 
 
 @dataclass(frozen=True)
-class ConflictBlock:
-    """Line-indexed span `[start_line, end_line)` of an original Git merge conflict block."""
-
-    start_line: int
-    end_line: int
-    marker_width: int
-    has_diff3_base: bool = False
-
-
-@dataclass(frozen=True)
-class FileConflictLocalization:
-    """Anchored conflict-block localization and exact non-conflict regions for one file."""
-
-    path: str
-    mode: str
-    marker_width: int
-    blocks: tuple[ConflictBlock, ...]
-    non_conflict_segments: tuple[tuple[str, ...], ...]
-
-
-@dataclass(frozen=True)
 class ActiveConflictMerge:
     """Pinned controller state for an in-progress `--no-commit --no-ff` conflict merge."""
 
     worktree_path: Path
     head_sha: str
     target_sha: str
-    merge_base_sha: str
     conflict_paths: tuple[str, ...]
-    conflict_modes: dict[str, str]
-    localizations: dict[str, FileConflictLocalization]
-    non_conflict_index: dict[str, tuple[str, str]]
+    marker_widths: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -190,17 +167,6 @@ class ConflictCommitResult:
     reason: str = ""
 
 
-_NON_CONTENT_MERGE_MARKERS: tuple[str, ...] = (
-    "CONFLICT (rename",
-    "CONFLICT (modify/delete",
-    "CONFLICT (file/directory",
-    "CONFLICT (directory/file",
-    "CONFLICT (add/add",
-    "CONFLICT (submodule",
-    "CONFLICT (binary",
-    "Cannot merge binary files",
-)
-
 _STANDARD_CONFLICT_MARKER_RE = re.compile(
     r"^(?:<{7,}(?:[ \t].*)?|\|{7,}(?:[ \t].*)?|={7,}[ \t]*|>{7,}(?:[ \t].*)?)$"
 )
@@ -229,207 +195,13 @@ def _is_conflict_marker_line(line: str, *, marker_width: int = 7) -> bool:
     return False
 
 
-def _is_subsequence_contiguous(needle: Sequence[str], haystack: Sequence[str]) -> bool:
-    """Return True if `needle` appears as a contiguous slice inside `haystack` (EOL-normalized)."""
-    if not needle:
-        return True
-    norm_needle = [_strip_line_eol(ln) for ln in needle]
-    norm_haystack = [_strip_line_eol(ln) for ln in haystack]
-    n_len = len(norm_needle)
-    h_len = len(norm_haystack)
-    if n_len > h_len:
-        return False
-    first = norm_needle[0]
-    for idx in range(h_len - n_len + 1):
-        if norm_haystack[idx] == first and norm_haystack[idx : idx + n_len] == norm_needle:
-            return True
-    return False
-
-
-def _localize_conflict_blocks(
-    *,
-    path: str,
-    mode: str,
-    marker_width: int,
-    target_sha: str,
-    base_lines: list[str],
-    ours_lines: list[str],
-    theirs_lines: list[str],
-    merged_lines: list[str],
-) -> FileConflictLocalization | None:
-    """Localize Git-generated conflict blocks and preserve pre-existing non-conflict regions.
-
-    Returns `None` if conflict blocks cannot be unambiguously localized (fail-closed).
-    """
-    if marker_width < 1 or not target_sha:
-        return None
-    start_prefix = "<" * marker_width + " HEAD"
-    base_prefix = "|" * marker_width
-    sep_exact = "=" * marker_width
-    end_prefix = ">" * marker_width + " "
-
-    def _matches_end(raw: str) -> bool:
-        stripped = _strip_line_eol(raw)
-        if not stripped.startswith(end_prefix):
-            return False
-        label = stripped[len(end_prefix) :].strip()
-        if not label:
-            return False
-        return label == target_sha or (len(label) >= 7 and target_sha.startswith(label))
-
-    def _matches_start(raw: str) -> bool:
-        return _strip_line_eol(raw) == start_prefix
-
-    def _matches_sep(raw: str) -> bool:
-        return _strip_line_eol(raw) == sep_exact
-
-    def _matches_base(raw: str) -> bool:
-        stripped = _strip_line_eol(raw)
-        return stripped == base_prefix or stripped.startswith(base_prefix + " ")
-
-    allowed_preexisting = {_strip_line_eol(ln) for ln in (*ours_lines, *theirs_lines, *base_lines)}
-
-    blocks: list[ConflictBlock] = []
-    idx = 0
-    total = len(merged_lines)
-    while idx < total:
-        if _matches_start(merged_lines[idx]):
-            start_idx = idx
-            scan = idx + 1
-            base_idx: int | None = None
-            sep_idx: int | None = None
-            end_idx: int | None = None
-            malformed = False
-            while scan < total:
-                cur = merged_lines[scan]
-                if _matches_start(cur):
-                    malformed = True
-                    break
-                if sep_idx is None:
-                    if _matches_base(cur):
-                        if base_idx is not None:
-                            malformed = True
-                            break
-                        base_idx = scan
-                    elif _matches_sep(cur):
-                        sep_idx = scan
-                    elif _matches_end(cur):
-                        malformed = True
-                        break
-                else:
-                    if _matches_sep(cur) or _matches_base(cur):
-                        malformed = True
-                        break
-                    if _matches_end(cur):
-                        end_idx = scan
-                        break
-                scan += 1
-
-            matched_git_block = False
-            if not malformed and sep_idx is not None and end_idx is not None:
-                ours_end = base_idx if base_idx is not None else sep_idx
-                ours_payload = merged_lines[start_idx + 1 : ours_end]
-                theirs_payload = merged_lines[sep_idx + 1 : end_idx]
-                base_ok = base_idx is None or _is_subsequence_contiguous(
-                    merged_lines[base_idx + 1 : sep_idx], base_lines
-                )
-                if (
-                    _is_subsequence_contiguous(ours_payload, ours_lines)
-                    and _is_subsequence_contiguous(theirs_payload, theirs_lines)
-                    and base_ok
-                ):
-                    matched_git_block = True
-
-            if matched_git_block:
-                assert end_idx is not None
-                blocks.append(
-                    ConflictBlock(
-                        start_line=start_idx,
-                        end_line=end_idx + 1,
-                        marker_width=marker_width,
-                        has_diff3_base=base_idx is not None,
-                    )
-                )
-                idx = end_idx + 1
-            else:
-                if _strip_line_eol(merged_lines[idx]) not in allowed_preexisting:
-                    return None
-                idx += 1
-        else:
-            if _matches_end(merged_lines[idx]):
-                return None
-            idx += 1
-
-    if not blocks:
-        return None
-
-    segments: list[tuple[str, ...]] = []
-    cursor = 0
-    for blk in blocks:
-        segments.append(tuple(merged_lines[cursor : blk.start_line]))
-        cursor = blk.end_line
-    segments.append(tuple(merged_lines[cursor:]))
-
-    # Every line-start conflict marker remaining outside localized blocks MUST be pre-existing
-    # (present verbatim in ours, theirs, or base); any newly synthesized stray marker fails closed.
-    for seg in segments:
-        for ln in seg:
-            if (
-                _is_conflict_marker_line(ln, marker_width=marker_width)
-                and _strip_line_eol(ln) not in allowed_preexisting
-            ):
-                return None
-
-    return FileConflictLocalization(
-        path=path,
-        mode=mode,
-        marker_width=marker_width,
-        blocks=tuple(blocks),
-        non_conflict_segments=tuple(segments),
-    )
-
-
-def _extract_resolved_block_slices(
-    loc: FileConflictLocalization,
-    resolved_lines: list[str],
-) -> list[list[str]] | None:
-    """Verify non-conflict segments are unchanged in order and return resolved block slices."""
-    segs = loc.non_conflict_segments
-    if len(segs) != len(loc.blocks) + 1:
-        return None
-
-    prefix = segs[0]
-    suffix = segs[-1]
-    if len(resolved_lines) < len(prefix) + len(suffix):
-        return None
-    if prefix and tuple(resolved_lines[: len(prefix)]) != prefix:
-        return None
-    if suffix and tuple(resolved_lines[len(resolved_lines) - len(suffix) :]) != suffix:
-        return None
-
-    mid_start = len(prefix)
-    mid_end = len(resolved_lines) - len(suffix)
-    if len(segs) == 2:
-        return [resolved_lines[mid_start:mid_end]]
-
-    slices: list[list[str]] = []
-    cursor = mid_start
-    for seg in segs[1:-1]:
-        seg_len = len(seg)
-        if seg_len == 0:
-            slices.append([])
-            continue
-        found_at: int | None = None
-        for pos in range(cursor, mid_end - seg_len + 1):
-            if tuple(resolved_lines[pos : pos + seg_len]) == seg:
-                found_at = pos
-                break
-        if found_at is None:
-            return None
-        slices.append(resolved_lines[cursor:found_at])
-        cursor = found_at + seg_len
-    slices.append(resolved_lines[cursor:mid_end])
-    return slices
+def _count_conflict_marker_lines(text: str, *, marker_width: int = 7) -> Counter[str]:
+    """Return counts of line-start conflict markers in `text` (EOL-stripped)."""
+    counts: Counter[str] = Counter()
+    for line in _split_lf_lines(text):
+        if _is_conflict_marker_line(line, marker_width=marker_width):
+            counts[_strip_line_eol(line)] += 1
+    return counts
 
 
 class _VerifyExecutionResult(CommandExecutionResult):
@@ -2359,74 +2131,27 @@ class GitWorktreeSandbox:
                 return f"Unsafe index flag in {worktree_path} at {entry[2:]!r}."
         return None
 
-    def _parse_ls_files_stage(
-        self, worktree_path: Path
-    ) -> tuple[dict[str, tuple[str, str]], dict[str, dict[int, tuple[str, str]]]]:
-        proc = self._run_git(["ls-files", "--stage", "-z"], cwd=worktree_path, check=True)
-        stage0: dict[str, tuple[str, str]] = {}
+    def _list_unmerged_entries(self, worktree_path: Path) -> dict[str, dict[int, tuple[str, str]]]:
+        """Parse `git ls-files -u -z` into `{path: {stage: (mode, oid)}}`."""
+        proc = self._run_git(["ls-files", "-u", "-z"], cwd=worktree_path, check=True)
         unmerged: dict[str, dict[int, tuple[str, str]]] = {}
         for record in self._split_nul_paths(proc.stdout):
             meta, sep, raw_path = record.partition("\t")
             if not sep or not raw_path:
-                raise WorkspaceError(f"Malformed git ls-files --stage record: {record!r}")
+                raise WorkspaceError(f"Malformed git ls-files -u record: {record!r}")
             parts = meta.split()
             if len(parts) != 3:
-                raise WorkspaceError(f"Malformed git ls-files --stage metadata: {meta!r}")
+                raise WorkspaceError(f"Malformed git ls-files -u metadata: {meta!r}")
             mode, oid, stage_str = parts
-            stage = int(stage_str)
-            if stage == 0:
-                stage0[raw_path] = (mode, oid)
-            else:
-                unmerged.setdefault(raw_path, {})[stage] = (mode, oid)
-        return stage0, unmerged
+            unmerged.setdefault(raw_path, {})[int(stage_str)] = (mode, oid)
+        return unmerged
 
-    def _read_blob_bytes(self, worktree_path: Path, oid: str) -> bytes | None:
-        proc = self._run_git(
-            ["cat-file", "blob", oid],
-            cwd=worktree_path,
-            check=False,
-            filesystem_io=True,
-        )
-        if proc.returncode != 0:
-            return None
-        return os.fsencode(proc.stdout)
-
-    def _read_tree_entry(
-        self, worktree_path: Path, commit_sha: str, rel_path: str
-    ) -> tuple[str, str] | None:
-        proc = self._run_git(
-            ["ls-tree", "-z", commit_sha, "--", rel_path],
-            cwd=worktree_path,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return None
-        records = self._split_nul_paths(proc.stdout)
-        if len(records) != 1:
-            return None
-        meta, sep, entry_path = records[0].partition("\t")
-        if not sep or entry_path != rel_path:
-            return None
-        parts = meta.split()
-        if len(parts) != 3 or parts[1] != "blob":
-            return None
-        return parts[0], parts[2]
-
-    def _inspect_conflict_gitattributes(
+    def _read_conflict_attrs(
         self, worktree_path: Path, paths: Sequence[str]
     ) -> tuple[dict[str, int] | None, str]:
-        """Inspect `.gitattributes` on `paths`; return `(marker_widths_by_path, error)`."""
-        attrs = (
-            "binary",
-            "diff",
-            "merge",
-            "text",
-            "filter",
-            "working-tree-encoding",
-            "conflict-marker-size",
-        )
+        """Read `.gitattributes` `binary`/`conflict-marker-size` for `paths`."""
         proc = self._run_git(
-            ["check-attr", "-z", *attrs, "--", *paths],
+            ["check-attr", "-z", "binary", "filter", "conflict-marker-size", "--", *paths],
             cwd=worktree_path,
             check=False,
         )
@@ -2439,35 +2164,19 @@ class GitWorktreeSandbox:
             if p:
                 by_path.setdefault(p, {})[attr_name] = val
 
-        marker_widths: dict[str, int] = {}
+        widths: dict[str, int] = {}
         for p in paths:
             p_attrs = by_path.get(p, {})
             if p_attrs.get("binary") == "set":
                 return None, f"Conflict file {p!r} is marked binary in .gitattributes."
-            if p_attrs.get("diff") == "unset":
-                return None, f"Conflict file {p!r} has -diff attribute in .gitattributes."
-            if p_attrs.get("text") == "unset":
-                return None, f"Conflict file {p!r} has -text attribute in .gitattributes."
-            merge_val = p_attrs.get("merge", "unspecified")
-            if merge_val not in {"unspecified", "text"}:
-                return None, (
-                    f"Conflict file {p!r} has non-standard merge attribute "
-                    f"({merge_val!r}) in .gitattributes."
-                )
             filter_val = p_attrs.get("filter", "unspecified")
             if filter_val not in {"unspecified", "unset"}:
                 return None, (
                     f"Conflict file {p!r} has filter attribute ({filter_val!r}) in .gitattributes."
                 )
-            enc_val = p_attrs.get("working-tree-encoding", "unspecified")
-            if enc_val not in {"unspecified", "unset"}:
-                return None, (
-                    f"Conflict file {p!r} has working-tree-encoding ({enc_val!r}) "
-                    "in .gitattributes."
-                )
             raw_width = p_attrs.get("conflict-marker-size", "unspecified")
             if raw_width in {"unspecified", "unset", ""}:
-                marker_widths[p] = 7
+                widths[p] = 7
             else:
                 try:
                     width = int(raw_width)
@@ -2479,68 +2188,26 @@ class GitWorktreeSandbox:
                     return None, (
                         f"Conflict file {p!r} has out-of-range conflict-marker-size={width}."
                     )
-                marker_widths[p] = width
-        return marker_widths, ""
+                widths[p] = width
+        return widths, ""
 
-    def _has_rename_involving_paths(
-        self,
-        worktree_path: Path,
-        merge_base_sha: str,
-        tip_sha: str,
-        conflict_set: set[str],
-    ) -> bool:
+    def _read_blob_text_at_rev(self, worktree_path: Path, rev: str, rel_path: str) -> str:
+        """Read UTF-8 text of `rev:rel_path`, returning empty string if absent or binary."""
         proc = self._run_git(
-            ["diff", "--find-renames", "--name-status", "-z", merge_base_sha, tip_sha, "--"],
+            ["show", f"{rev}:{rel_path}"],
             cwd=worktree_path,
             check=False,
+            filesystem_io=True,
         )
         if proc.returncode != 0:
-            return True
-        tokens = proc.stdout.split("\x00")
-        i = 0
-        n = len(tokens)
-        while i < n:
-            status = tokens[i]
-            if not status:
-                i += 1
-                continue
-            code = status[:1].upper()
-            if code in {"R", "C"}:
-                if i + 2 >= n:
-                    return True
-                src, dst = tokens[i + 1], tokens[i + 2]
-                if src in conflict_set or dst in conflict_set:
-                    return True
-                i += 3
-            else:
-                i += 2
-        return False
-
-    def _is_regular_file_mode_matching(
-        self, worktree_path: Path, rel_path: str, expected_mode: str
-    ) -> tuple[bool, str]:
-        """Verify no symlink along `rel_path`, regular file, and mode matches `expected_mode`."""
-        cur = worktree_path
-        for part in rel_path.split("/"):
-            if not part or part in {".", ".."}:
-                return False, f"Invalid conflict path segment in {rel_path!r}."
-            cur = cur / part
-            try:
-                if cur.is_symlink():
-                    return False, f"Conflict path {rel_path!r} traverses or is a symlink."
-            except OSError as exc:
-                return False, f"Cannot stat conflict path {rel_path!r}: {exc}"
+            return ""
+        raw = os.fsencode(proc.stdout)
+        if b"\x00" in raw:
+            return ""
         try:
-            st = os.lstat(cur)
-        except OSError as exc:
-            return False, f"Conflict file {rel_path!r} missing on disk: {exc}"
-        if not stat.S_ISREG(st.st_mode):
-            return False, f"Conflict path {rel_path!r} is not a regular file."
-        is_exec = bool(st.st_mode & stat.S_IXUSR)
-        want_exec = expected_mode == "100755"
-        if is_exec != want_exec:
-            return False, (f"Conflict file {rel_path!r} mode mismatch (expected {expected_mode}).")
-        return True, ""
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
 
     def _abort_owned_merge_if_matching(
         self, worktree_path: Path, *, expected_head_sha: str, expected_target_sha: str
@@ -2592,7 +2259,7 @@ class GitWorktreeSandbox:
         target_sha: str,
         expected_head_sha: str,
     ) -> ConflictMergeStartResult:
-        """Start `git merge --no-commit --no-ff <T>` and strictly classify text-only conflicts."""
+        """Start `git merge --no-commit --no-ff <T>` in a clean worktree for bounded resolution."""
         clean_target = target_sha.strip()
         clean_head = expected_head_sha.strip()
         if (
@@ -2643,16 +2310,6 @@ class GitWorktreeSandbox:
                 status="clean", reason="Target commit is already an ancestor of HEAD."
             )
 
-        mb_proc = self._run_git(
-            ["merge-base", clean_head, clean_target], cwd=worktree_path, check=False
-        )
-        if mb_proc.returncode != 0 or not mb_proc.stdout.strip():
-            return ConflictMergeStartResult(
-                status="rejected",
-                reason="Cannot determine unique merge-base between HEAD and target.",
-            )
-        merge_base_sha = mb_proc.stdout.strip()
-
         merge_proc = self._run_git(
             [
                 "-c",
@@ -2700,162 +2357,41 @@ class GitWorktreeSandbox:
                 reason=f"Merge did not enter expected conflict state: {detail}",
             )
 
-        merge_out = f"{merge_proc.stdout}\n{merge_proc.stderr}"
-        for marker in _NON_CONTENT_MERGE_MARKERS:
-            if marker in merge_out:
-                return _reject(f"Unsupported non-content merge conflict ({marker}).")
-
         try:
-            non_conflict_index, unmerged = self._parse_ls_files_stage(worktree_path)
+            unmerged = self._list_unmerged_entries(worktree_path)
         except WorkspaceError as exc:
             return _reject(str(exc))
         if not unmerged:
             return _reject("No unmerged entries found after conflicting merge.")
 
-        # Verify porcelain status reports strictly `UU` for every unmerged path and no untracked.
-        st_proc = self._run_git(
-            ["status", "--porcelain=v1", "--untracked-files=all", "-z"],
-            cwd=worktree_path,
-            check=False,
-        )
-        if st_proc.returncode != 0:
-            return _reject("Failed to inspect post-merge status.")
-        st_tokens = st_proc.stdout.split("\x00")
-        unmerged_status: dict[str, str] = {}
-        i = 0
-        while i < len(st_tokens):
-            tok = st_tokens[i]
-            if not tok:
-                i += 1
-                continue
-            if len(tok) < 4:
-                return _reject(f"Malformed git status entry: {tok!r}")
-            xy = tok[:2]
-            rel_p = tok[3:]
-            if xy == "??":
-                return _reject(f"Unexpected untracked path after merge: {rel_p!r}")
-            if "U" in xy or xy in {"AA", "DD"}:
-                if xy != "UU":
-                    return _reject(
-                        f"Unsupported conflict kind {xy!r} at {rel_p!r}; "
-                        "only same-path modify/modify (UU) conflicts are supported."
-                    )
-                unmerged_status[rel_p] = xy
-            if xy[0] in {"R", "C"} or xy[1] in {"R", "C"}:
-                i += 2
-            else:
-                i += 1
-        if set(unmerged_status) != set(unmerged):
-            return _reject("Unmerged status entries do not match index unmerged stages.")
-
         conflict_paths = tuple(sorted(unmerged))
-        conflict_set = set(conflict_paths)
-        if self._has_rename_involving_paths(
-            worktree_path, merge_base_sha, clean_head, conflict_set
-        ) or self._has_rename_involving_paths(
-            worktree_path, merge_base_sha, clean_target, conflict_set
-        ):
-            return _reject("Conflict involves a renamed file on one or both sides.")
-
-        marker_widths, attr_err = self._inspect_conflict_gitattributes(
-            worktree_path, conflict_paths
-        )
+        marker_widths, attr_err = self._read_conflict_attrs(worktree_path, conflict_paths)
         if marker_widths is None:
             return _reject(attr_err)
 
-        conflict_modes: dict[str, str] = {}
-        localizations: dict[str, FileConflictLocalization] = {}
         for rel_p in conflict_paths:
             if _ambiguous_path(rel_p) or _normalize_repo_rel_path(rel_p) != rel_p:
                 return _reject(f"Ambiguous conflict path {rel_p!r}.")
-            stages = unmerged[rel_p]
-            if set(stages.keys()) != {1, 2, 3}:
+            modes = {mode for mode, _oid in unmerged[rel_p].values()}
+            if not modes.issubset({"100644", "100755"}):
                 return _reject(
-                    f"Conflict path {rel_p!r} does not have all 3 stages "
-                    f"(found stages {sorted(stages)})."
+                    f"Conflict path {rel_p!r} involves unsupported Git entry mode(s): "
+                    f"{sorted(modes)}."
                 )
-            (m1, oid1), (m2, oid2), (m3, oid3) = stages[1], stages[2], stages[3]
-            if m1 not in {"100644", "100755"} or m1 != m2 or m2 != m3:
-                return _reject(
-                    f"Conflict path {rel_p!r} has unsupported or mismatched modes "
-                    f"({m1}, {m2}, {m3})."
-                )
-            # Same-path 3-tree check catches any rename (including both-side renames).
-            if self._read_tree_entry(worktree_path, merge_base_sha, rel_p) != (m1, oid1):
-                return _reject(
-                    f"Conflict path {rel_p!r} stage-1 blob does not match merge-base path "
-                    "(possible rename)."
-                )
-            if self._read_tree_entry(worktree_path, clean_head, rel_p) != (m2, oid2):
-                return _reject(f"Conflict path {rel_p!r} stage-2 blob does not match HEAD path.")
-            if self._read_tree_entry(worktree_path, clean_target, rel_p) != (m3, oid3):
-                return _reject(f"Conflict path {rel_p!r} stage-3 blob does not match target path.")
-
-            # Git binary heuristic via --numstat on both sides.
-            for tip in (clean_head, clean_target):
-                num_proc = self._run_git(
-                    [
-                        "diff",
-                        "--numstat",
-                        "--no-renames",
-                        "--ignore-submodules=none",
-                        "-z",
-                        merge_base_sha,
-                        tip,
-                        "--",
-                        rel_p,
-                    ],
-                    cwd=worktree_path,
-                    check=False,
-                )
-                if num_proc.returncode != 0:
-                    return _reject(f"Failed numstat binary check on {rel_p!r}.")
-                for rec in self._split_nul_paths(num_proc.stdout):
-                    parts = rec.split("\t", 2)
-                    if len(parts) == 3 and parts[0] == "-" and parts[1] == "-":
-                        return _reject(f"Conflict file {rel_p!r} detected as binary by git diff.")
-
-            mode_ok, mode_err = self._is_regular_file_mode_matching(worktree_path, rel_p, m1)
-            if not mode_ok:
-                return _reject(mode_err)
-
-            decoded_stages: list[list[str]] = []
-            for stage_num, oid in ((1, oid1), (2, oid2), (3, oid3)):
-                raw_blob = self._read_blob_bytes(worktree_path, oid)
-                if raw_blob is None:
-                    return _reject(f"Failed to read stage {stage_num} blob for {rel_p!r}.")
-                if b"\x00" in raw_blob:
-                    return _reject(f"Binary NUL byte found in stage {stage_num} of {rel_p!r}.")
+            disk_path = worktree_path / rel_p
+            if disk_path.is_symlink():
+                return _reject(f"Conflict path {rel_p!r} is a symlink.")
+            if disk_path.is_file():
                 try:
-                    decoded_stages.append(_split_lf_lines(raw_blob.decode("utf-8")))
+                    raw = disk_path.read_bytes()
+                except OSError as exc:
+                    return _reject(f"Failed to read conflict file {rel_p!r}: {exc}")
+                if b"\x00" in raw:
+                    return _reject(f"Binary NUL byte found in conflict file {rel_p!r}.")
+                try:
+                    raw.decode("utf-8")
                 except UnicodeDecodeError:
-                    return _reject(f"Non-UTF-8 binary content in stage {stage_num} of {rel_p!r}.")
-
-            try:
-                disk_bytes = (worktree_path / rel_p).read_bytes()
-            except OSError as exc:
-                return _reject(f"Failed to read conflict file {rel_p!r} on disk: {exc}")
-            if b"\x00" in disk_bytes:
-                return _reject(f"Binary NUL byte found in working file {rel_p!r}.")
-            try:
-                merged_lines = _split_lf_lines(disk_bytes.decode("utf-8"))
-            except UnicodeDecodeError:
-                return _reject(f"Non-UTF-8 content in working conflict file {rel_p!r}.")
-
-            loc = _localize_conflict_blocks(
-                path=rel_p,
-                mode=m1,
-                marker_width=marker_widths[rel_p],
-                target_sha=clean_target,
-                base_lines=decoded_stages[0],
-                ours_lines=decoded_stages[1],
-                theirs_lines=decoded_stages[2],
-                merged_lines=merged_lines,
-            )
-            if loc is None:
-                return _reject(f"Could not safely localize conflict blocks in {rel_p!r}; pausing.")
-            conflict_modes[rel_p] = m1
-            localizations[rel_p] = loc
+                    return _reject(f"Non-UTF-8 binary content in conflict file {rel_p!r}.")
 
         return ConflictMergeStartResult(
             status="conflict",
@@ -2863,11 +2399,8 @@ class GitWorktreeSandbox:
                 worktree_path=worktree_path,
                 head_sha=clean_head,
                 target_sha=clean_target,
-                merge_base_sha=merge_base_sha,
                 conflict_paths=conflict_paths,
-                conflict_modes=conflict_modes,
-                localizations=localizations,
-                non_conflict_index=non_conflict_index,
+                marker_widths=marker_widths,
             ),
         )
 
@@ -2896,7 +2429,7 @@ class GitWorktreeSandbox:
         active_merge: ActiveConflictMerge,
         spec: SpecContract,
     ) -> ConflictStageResult:
-        """Validate runner edits, stage ONLY original conflict paths, and check `T -> W`."""
+        """Validate conflict-marker absence, stage resolved worktree, and check `T -> W`."""
         wt = active_merge.worktree_path
         if not spec.allowed_paths:
             return ConflictStageResult(
@@ -2917,8 +2450,7 @@ class GitWorktreeSandbox:
                     "runner commits are forbidden."
                 ),
             )
-        merge_head = self._read_merge_head(wt)
-        if merge_head != active_merge.target_sha:
+        if self._read_merge_head(wt) != active_merge.target_sha:
             return ConflictStageResult(
                 ok=False,
                 reason="MERGE_HEAD missing or changed during conflict resolution.",
@@ -2935,176 +2467,155 @@ class GitWorktreeSandbox:
                     reason=f"Unsafe index flags introduced at {entry[2:]!r}.",
                 )
 
+        ignored = self._ignored_boundary_inputs(wt)
+        if ignored:
+            ignored_boundary = evaluate_path_boundaries(
+                changed_files=ignored,
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=[
+                    *self._contract_violations(spec, ignored),
+                    BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT,
+                ],
+                protected_paths=self.protected_paths,
+                allowed_paths=spec.allowed_paths,
+                authorized_protected_paths=spec.authorized_protected_paths,
+            )
+            return ConflictStageResult(
+                ok=False,
+                path_boundary_violation=True,
+                boundary_check=ignored_boundary,
+                reason=(
+                    "Untrusted ignored file(s) created during conflict resolution: "
+                    f"{', '.join(ignored)}"
+                ),
+            )
+
+        try:
+            cur_unmerged = self._list_unmerged_entries(wt)
+        except WorkspaceError as exc:
+            return ConflictStageResult(ok=False, reason=str(exc))
+
+        conflict_set = set(active_merge.conflict_paths)
+        extra_unmerged = sorted(set(cur_unmerged) - conflict_set)
+        if extra_unmerged:
+            extra_boundary = evaluate_path_boundaries(
+                changed_files=extra_unmerged,
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=self._contract_violations(spec, extra_unmerged),
+                protected_paths=self.protected_paths,
+                allowed_paths=spec.allowed_paths,
+                authorized_protected_paths=spec.authorized_protected_paths,
+            )
+            return ConflictStageResult(
+                ok=False,
+                path_boundary_violation=not extra_boundary.passed,
+                boundary_check=extra_boundary if not extra_boundary.passed else None,
+                reason=f"Unexpected unmerged entries appeared: {', '.join(extra_unmerged)}",
+            )
+
         untracked = self._split_nul_paths(
             self._run_git(
                 ["ls-files", "--others", "--exclude-standard", "-z"], cwd=wt, check=True
             ).stdout
         )
-        ignored = self._ignored_boundary_inputs(wt)
-        untracked.extend(ignored)
         if untracked:
-            violations = self._contract_violations(spec, untracked)
-            if ignored:
-                violations.append(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
-            if self._validate_symlink_boundaries(wt, untracked, spec)[2]:
-                violations.append(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
-            untracked_boundary = evaluate_path_boundaries(
-                changed_files=untracked,
-                boundary_policy=self.boundary_policy,
-                nonwaivable_reasons=violations,
-                protected_paths=self.protected_paths,
-                allowed_paths=spec.allowed_paths,
-                authorized_protected_paths=spec.authorized_protected_paths,
-            )
-            return ConflictStageResult(
-                ok=False,
-                path_boundary_violation=not untracked_boundary.passed,
-                boundary_check=untracked_boundary if not untracked_boundary.passed else None,
-                reason=(
-                    f"Untracked file(s) created during conflict resolution: {', '.join(untracked)}"
-                ),
-            )
+            sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(wt, untracked, spec)
+            if sym_prot or sym_out or sym_reasons:
+                sym_boundary = evaluate_path_boundaries(
+                    changed_files=untracked,
+                    boundary_policy=self.boundary_policy,
+                    nonwaivable_reasons=[
+                        *self._contract_violations(spec, untracked),
+                        BoundaryNonWaivableReason.SYMLINK_ESCAPE,
+                    ],
+                    protected_paths=self.protected_paths,
+                    allowed_paths=spec.allowed_paths,
+                    authorized_protected_paths=spec.authorized_protected_paths,
+                )
+                return ConflictStageResult(
+                    ok=False,
+                    path_boundary_violation=True,
+                    boundary_check=sym_boundary,
+                    reason="; ".join(r for r in (sym_boundary.reason, *sym_reasons) if r),
+                )
 
-        try:
-            cur_stage0, cur_unmerged = self._parse_ls_files_stage(wt)
-        except WorkspaceError as exc:
-            return ConflictStageResult(ok=False, reason=str(exc))
-
-        conflict_set = set(active_merge.conflict_paths)
-        cur_non_conflict_stage0 = {
-            p: meta for p, meta in cur_stage0.items() if p not in conflict_set
-        }
-        expected_non_conflict = active_merge.non_conflict_index
-        changed_index_paths = sorted(
-            p
-            for p in (set(cur_non_conflict_stage0) | set(expected_non_conflict))
-            if cur_non_conflict_stage0.get(p) != expected_non_conflict.get(p)
-        )
-        extra_unmerged = sorted(set(cur_unmerged) - conflict_set)
-
-        # Ensure no unstaged edits to non-conflict files.
-        wt_diff_paths = self._split_nul_paths(
+        wt_dirty = self._split_nul_paths(
             self._run_git(
                 ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--"],
                 cwd=wt,
                 check=True,
             ).stdout
         )
-        non_conflict_dirty = sorted(p for p in wt_diff_paths if p not in conflict_set)
+        staged_dirty = self._split_nul_paths(
+            self._run_git(
+                [
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    "--name-only",
+                    "-z",
+                    "--",
+                ],
+                cwd=wt,
+                check=True,
+            ).stdout
+        )
+        paths_to_scan = sorted({*active_merge.conflict_paths, *wt_dirty, *staged_dirty, *untracked})
 
-        touched_non_conflict = sorted({*changed_index_paths, *extra_unmerged, *non_conflict_dirty})
-        if touched_non_conflict:
-            boundary = evaluate_path_boundaries(
-                changed_files=touched_non_conflict,
-                boundary_policy=self.boundary_policy,
-                nonwaivable_reasons=self._contract_violations(spec, touched_non_conflict),
-                protected_paths=self.protected_paths,
-                allowed_paths=spec.allowed_paths,
-                authorized_protected_paths=spec.authorized_protected_paths,
-            )
-            reason_parts: list[str] = []
-            if changed_index_paths:
-                reason_parts.append(
-                    "Non-conflict index entries were modified during conflict resolution: "
-                    f"{', '.join(changed_index_paths)}"
-                )
-            if extra_unmerged:
-                reason_parts.append(
-                    f"Unexpected unmerged entries appeared: {', '.join(extra_unmerged)}"
-                )
-            if non_conflict_dirty:
-                reason_parts.append(
-                    "Runner modified non-conflict file(s) during conflict resolution: "
-                    f"{', '.join(non_conflict_dirty)}"
-                )
-            return ConflictStageResult(
-                ok=False,
-                path_boundary_violation=not boundary.passed,
-                boundary_check=boundary if not boundary.passed else None,
-                reason="; ".join(reason_parts),
-            )
-
-        # Validate every conflict path on disk before controller-only staging.
-        for rel_p in active_merge.conflict_paths:
-            expected_mode = active_merge.conflict_modes[rel_p]
-            mode_ok, mode_err = self._is_regular_file_mode_matching(wt, rel_p, expected_mode)
-            if not mode_ok:
-                return ConflictStageResult(ok=False, reason=mode_err)
+        # Verify zero leftover/added conflict markers on all touched and conflict files.
+        for rel_p in paths_to_scan:
+            disk_path = wt / rel_p
+            if disk_path.is_symlink() or not disk_path.is_file():
+                continue
             try:
-                raw_bytes = (wt / rel_p).read_bytes()
+                raw_bytes = disk_path.read_bytes()
             except OSError as exc:
                 return ConflictStageResult(
-                    ok=False, reason=f"Cannot read resolved conflict file {rel_p!r}: {exc}"
+                    ok=False, reason=f"Cannot read resolved file {rel_p!r}: {exc}"
                 )
             if b"\x00" in raw_bytes:
-                return ConflictStageResult(
-                    ok=False, reason=f"Binary NUL byte introduced in resolved file {rel_p!r}."
-                )
+                if rel_p in conflict_set:
+                    return ConflictStageResult(
+                        ok=False, reason=f"Binary NUL byte introduced in resolved file {rel_p!r}."
+                    )
+                continue
             try:
-                resolved_lines = _split_lf_lines(raw_bytes.decode("utf-8"))
+                text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
-                return ConflictStageResult(
-                    ok=False, reason=f"Non-UTF-8 bytes introduced in resolved file {rel_p!r}."
+                if rel_p in conflict_set:
+                    return ConflictStageResult(
+                        ok=False, reason=f"Non-UTF-8 bytes introduced in resolved file {rel_p!r}."
+                    )
+                continue
+            marker_width = active_merge.marker_widths.get(rel_p, 7)
+            resolved_counts = _count_conflict_marker_lines(text, marker_width=marker_width)
+            if resolved_counts:
+                ours_counts = _count_conflict_marker_lines(
+                    self._read_blob_text_at_rev(wt, active_merge.head_sha, rel_p),
+                    marker_width=marker_width,
                 )
-
-            loc = active_merge.localizations[rel_p]
-            resolved_slices = _extract_resolved_block_slices(loc, resolved_lines)
-            if resolved_slices is None:
-                return ConflictStageResult(
-                    ok=False,
-                    reason=(
-                        f"Non-conflict region(s) in {rel_p!r} were modified during "
-                        "conflict resolution."
-                    ),
+                theirs_counts = _count_conflict_marker_lines(
+                    self._read_blob_text_at_rev(wt, active_merge.target_sha, rel_p),
+                    marker_width=marker_width,
                 )
-            for block_idx, r_slice in enumerate(resolved_slices):
-                for ln in r_slice:
-                    if _is_conflict_marker_line(ln, marker_width=loc.marker_width):
+                for marker_line, cnt in resolved_counts.items():
+                    if cnt > max(ours_counts[marker_line], theirs_counts[marker_line]):
                         return ConflictStageResult(
                             ok=False,
                             reason=(
-                                f"Unresolved or added conflict marker in {rel_p!r} "
-                                f"(conflict block {block_idx + 1}): {_strip_line_eol(ln)!r}"
+                                f"Unresolved or added conflict marker in {rel_p!r}: {marker_line!r}"
                             ),
                         )
 
-        # Controller-only staging of the original conflict paths.
-        self._run_git(["add", "--", *active_merge.conflict_paths], cwd=wt, check=True)
+        # Stage all resolved changes and verify zero unmerged entries remain.
+        self._run_git(["add", "-A"], cwd=wt, check=True)
 
-        post_stage0, post_unmerged = self._parse_ls_files_stage(wt)
+        post_unmerged = self._list_unmerged_entries(wt)
         if post_unmerged:
             return ConflictStageResult(
                 ok=False,
                 reason=f"Unmerged entries remain after staging: {', '.join(sorted(post_unmerged))}",
-            )
-        post_non_conflict = {p: meta for p, meta in post_stage0.items() if p not in conflict_set}
-        if post_non_conflict != active_merge.non_conflict_index:
-            return ConflictStageResult(
-                ok=False,
-                reason="Non-conflict index entries changed unexpectedly after staging.",
-            )
-        for rel_p in active_merge.conflict_paths:
-            staged_entry = post_stage0.get(rel_p)
-            if staged_entry is None or staged_entry[0] != active_merge.conflict_modes[rel_p]:
-                return ConflictStageResult(
-                    ok=False,
-                    reason=f"Staged mode mismatch on {rel_p!r} after controller staging.",
-                )
-
-        remaining_dirty = self._split_nul_paths(
-            self._run_git(
-                ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--"],
-                cwd=wt,
-                check=True,
-            ).stdout
-        )
-        if remaining_dirty:
-            return ConflictStageResult(
-                ok=False,
-                reason=(
-                    f"Working tree differs from staged index after staging: "
-                    f"{', '.join(remaining_dirty)}"
-                ),
             )
 
         tree_oid = self._run_git(["write-tree"], cwd=wt, check=True).stdout.strip()
@@ -5270,26 +4781,29 @@ class GitWorktreeSandbox:
                 pass
         return self.run_verify(worktree_path, verify_cmd)
 
-    def run_verify_with_trial_merge(
+    def run_detached_trial_merge_verify(
         self,
-        worktree_path: Path,
+        head_sha: str,
+        target_sha: str,
         target_branch: str,
         verify_cmd: str,
         *,
+        worktree_path: Path | None = None,
         stop_event: threading.Event | None = None,
     ) -> CommandExecutionResult:
-        """Run `verify_cmd` against an ephemeral detached trial-merge scratch worktree."""
-        target_sha = self._resolve_target_sha(target_branch)
-        head_sha = self.get_head_sha(worktree_path)
-        anc = self._run_git(
-            ["merge-base", "--is-ancestor", target_sha, head_sha],
-            cwd=worktree_path,
-            check=False,
-        )
-        if anc.returncode == 0:
-            return self._invoke_run_verify(worktree_path, verify_cmd, stop_event=stop_event)
+        """Run `verify_cmd` against a detached trial-merge of `head_sha` + `target_sha`."""
+        clean_head = self._validate_pinned_rev(head_sha, label="head_sha")
+        clean_target = self._validate_pinned_rev(target_sha, label="target_sha")
+        if worktree_path is not None:
+            anc = self._run_git(
+                ["merge-base", "--is-ancestor", clean_target, clean_head],
+                cwd=worktree_path,
+                check=False,
+            )
+            if anc.returncode == 0:
+                return self._invoke_run_verify(worktree_path, verify_cmd, stop_event=stop_event)
 
-        with self._verification_checkout(head_sha) as scratch_dir:
+        with self._verification_checkout(clean_head) as scratch_dir:
             merge_proc = self._run_git(
                 [
                     "-c",
@@ -5299,7 +4813,7 @@ class GitWorktreeSandbox:
                     "merge",
                     "--no-ff",
                     "--no-edit",
-                    target_sha,
+                    clean_target,
                 ],
                 cwd=scratch_dir,
                 check=False,
@@ -5316,6 +4830,26 @@ class GitWorktreeSandbox:
                 )
             self._assert_checkout_symlinks_contained(scratch_dir)
             return self._invoke_run_verify(scratch_dir, verify_cmd, stop_event=stop_event)
+
+    def run_verify_with_trial_merge(
+        self,
+        worktree_path: Path,
+        target_branch: str,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CommandExecutionResult:
+        """Run `verify_cmd` against an ephemeral detached trial-merge scratch worktree."""
+        target_sha = self._resolve_target_sha(target_branch)
+        head_sha = self.get_head_sha(worktree_path)
+        return self.run_detached_trial_merge_verify(
+            head_sha,
+            target_sha,
+            target_branch,
+            verify_cmd,
+            worktree_path=worktree_path,
+            stop_event=stop_event,
+        )
 
     @contextmanager
     def _verification_checkout(self, head_sha: str) -> Iterator[Path]:

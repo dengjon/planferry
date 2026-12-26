@@ -4046,13 +4046,11 @@ def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
     assert 1 in codex_rounds_seen
 
 
-def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_path: Path) -> None:
-    """All 4 conflict re-entry shapes collapse to 1 full Blocking Council pass with persistence."""
-    from forgecruise.engine._conflict_resolve import (
-        ConflictReentryReviewState,
-        execute_conflict_reentry_review,
-    )
-    from forgecruise.engine._review_ops import CoverageWarningTracker
+def test_blocking_council_conflict_reentry_routes_directly_through_review_ops(
+    tmp_path: Path,
+) -> None:
+    """Post-conflict re-entry runs unified Blocking Council directly via `_review_ops`."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
     from forgecruise.models import FindingDelta
 
     repo = _init_repo(tmp_path)
@@ -4070,8 +4068,6 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
-            promotion_final_audit=True,
-            final_audit_on_truncation=True,
             council=CouncilPolicyConfig(mode="blocking", seats=2),
         ),
     )
@@ -4101,8 +4097,6 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
     old_head = sb.commit_all(wt, "feat: initial")
     (wt / "app" / "m.py").write_text("M = 2\n", encoding="utf-8")
     new_head = sb.commit_all(wt, "merge: resolved conflict")
-    diff_text = sb.get_diff(wt, base_sha)
-    plan = engine.runtime.resolve_council_plan(spec, stage="converge", review_runner=rec)
     pr = host.ensure_pull_request(
         spec=spec,
         branch_name="fc/FEAT-540-reentry",
@@ -4111,146 +4105,11 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         body="pr",
     )
 
-    conv_cfg = ConvergenceConfig(
-        stage="converge",
-        handoff_stage=HandoffStage.CONVERGE,
-        max_autofix_rounds=2,
-        verify_cmd="true",
-        coding_runner=rec,
-        review_runner=rec,
-        sync_pr=True,
-        sync_pr_after_local_checks=False,
-        post_review_comments=True,
-    )
-
-    # Test all 4 states cleanly: (1) full only, (2) full+delta empty ledger,
-    # (3) full+delta with non-empty frozen_ledger (verifying prior-round findings become FIXED!),
-    # (4) pending_full=False, pending_delta=True (_conflict_resolve.py:1363)
-    states = [
-        ("case1", ConflictReentryReviewState(pending_full=True, pending_delta=False), []),
-        (
-            "case2",
-            ConflictReentryReviewState(
-                pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
-            ),
-            [],
-        ),
-        (
-            "case3",
-            ConflictReentryReviewState(
-                pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
-            ),
-            [
-                ReviewFinding(
-                    id="run-case3-converge-r0-f1",
-                    run_id="run-case3",
-                    round_num=0,
-                    severity=FindingSeverity.MAJOR,
-                    category="correctness",
-                    file_path="app/m.py",
-                    line=1,
-                    title="Prior round blocker",
-                    detail="Must be marked FIXED when clean re-entry persists.",
-                    evidence_trace="app/m.py:1",
-                )
-            ],
-        ),
-        (
-            "case4",
-            ConflictReentryReviewState(
-                pending_full=False, pending_delta=True, delta_baseline_head_sha=old_head
-            ),
-            [],
-        ),
-    ]
-    for label, state, ledger in states:
-        rec.review_calls.clear()
-        posted_comments.clear()
-        run = st.create_run(
-            RunRecord(
-                id=f"run-{label}",
-                spec_id=spec.id,
-                phase=RunPhase.IN_REVIEW,
-                stage=RunStage.CONVERGE,
-                branch_name="fc/FEAT-540-reentry",
-                target_branch="main",
-                base_sha=base_sha,
-                head_sha=new_head,
-            )
-        )
-        if ledger:
-            persist_annotated_findings(engine.runtime, run.id, 0, ledger, stage="converge")
-            # Also seed stale surplus round-1 findings to verify same-round replacement
-            persist_annotated_findings(
-                engine.runtime,
-                run.id,
-                1,
-                [
-                    ReviewFinding(
-                        id=f"{run.id}-converge-r1-f1",
-                        run_id=run.id,
-                        round_num=1,
-                        severity=FindingSeverity.MINOR,
-                        category="style",
-                        file_path="app/m.py",
-                        line=1,
-                        title="Stale round 1 note",
-                        detail="Should be removed on clean replacement.",
-                    )
-                ],
-                stage="converge",
-            )
-        cov = CoverageWarningTracker(engine.runtime, spec.id, run.id, True)
-        out = execute_conflict_reentry_review(
-            engine.runtime,
-            reentry_state=state,
-            spec=spec,
-            eval_spec=spec,
-            run=run,
-            worktree_path=wt,
-            base_sha=base_sha,
-            head_sha=new_head,
-            last_diff=diff_text,
-            changed_files=["app/m.py"],
-            round_num=1,
-            cfg=conv_cfg,
-            prev_head_sha=old_head,
-            frozen_ledger=ledger,
-            current_pr=pr,
-            stop_event=None,
-            council_plan=plan,
-            coverage_warnings=cov,
-        )
-        assert out.status == "passed"
-        assert out.reentry_state is None
-        assert out.prev_head_sha == new_head
-        assert out.prior_closed is False
-        # Exactly 1 Blocking Council pass (2 seats, all DISCOVERY, 0 delta / 0 FINAL_BLOCKER_AUDIT)
-        assert len(rec.review_calls) == 2
-        assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec.review_calls)
-        assert len(posted_comments) == 1
-        if ledger:
-            r0_persisted = st.list_findings(run.id, round_num=0)
-            assert len(r0_persisted) == 1
-            assert r0_persisted[0].delta == FindingDelta.FIXED
-            assert st.list_findings(run.id, round_num=1) == []
-
-    # Paused-then-resumed reentry_state preserves reentry_state & prev_head_sha,
-    # and lagging/unpushed PR suppresses comments.
-    pause_once = True
-
-    def _pause_then_pass(req: ReviewRequest, _stop: Any) -> ReviewResult:
-        if pause_once and "security_invariants" in req.run_id:
-            raise RuntimeError("transient outage")
-        return ReviewResult(summary="ok", findings=[], duration_ms=5)
-
-    rec_pause = _RecordingReviewRunner(on_review=_pause_then_pass)
-    cfg_lag = ConvergenceConfig(
-        **{**conv_cfg.__dict__, "review_runner": rec_pause, "sync_pr_after_local_checks": True}
-    )
-    run_p = st.create_run(
+    # 1. Clean conflict re-entry marks prior findings FIXED, replaces stale round-1 notes,
+    #    and runs exactly 1 Blocking Council full pass (2 DISCOVERY seats).
+    run1 = st.create_run(
         RunRecord(
-            id="run-pause-resume",
+            id="run-reentry-clean",
             spec_id=spec.id,
             phase=RunPhase.IN_REVIEW,
             stage=RunStage.CONVERGE,
@@ -4260,63 +4119,76 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
             head_sha=new_head,
         )
     )
-    state_p = ConflictReentryReviewState(
-        pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
-    )
-    posted_comments.clear()
-    lagging_pr = pr.model_copy(update={"head_sha": old_head})
-    cov_p = CoverageWarningTracker(engine.runtime, spec.id, run_p.id, True)
-    out_paused = execute_conflict_reentry_review(
+    prior_ledger = [
+        ReviewFinding(
+            id="run-reentry-clean-converge-r0-f1",
+            run_id=run1.id,
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            file_path="app/m.py",
+            line=1,
+            title="Prior round blocker",
+            detail="Must be marked FIXED when clean re-entry persists.",
+            evidence_trace="app/m.py:1",
+        )
+    ]
+    persist_annotated_findings(engine.runtime, run1.id, 0, prior_ledger, stage="converge")
+    persist_annotated_findings(
         engine.runtime,
-        reentry_state=state_p,
+        run1.id,
+        1,
+        [
+            ReviewFinding(
+                id=f"{run1.id}-converge-r1-f1",
+                run_id=run1.id,
+                round_num=1,
+                severity=FindingSeverity.MINOR,
+                category="style",
+                file_path="app/m.py",
+                line=1,
+                title="Stale round 1 note",
+                detail="Should be removed on clean replacement.",
+            )
+        ],
+        stage="converge",
+    )
+    conv_cfg = ConvergenceConfig(
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        max_autofix_rounds=2,
+        verify_cmd="true",
+        coding_runner=rec,
+        review_runner=rec,
+        sync_pr=True,
+        sync_pr_after_local_checks=False,
+        commit_round0=False,
+        post_review_comments=True,
+    )
+    out1 = engine.convergence.run(
         spec=spec,
-        eval_spec=spec,
-        run=run_p,
+        run=run1,
         worktree_path=wt,
         base_sha=base_sha,
-        head_sha=new_head,
-        last_diff=diff_text,
-        changed_files=["app/m.py"],
-        round_num=1,
-        cfg=cfg_lag,
-        prev_head_sha=old_head,
-        frozen_ledger=[],
-        current_pr=lagging_pr,
-        stop_event=None,
-        council_plan=plan,
-        coverage_warnings=cov_p,
+        cfg=conv_cfg,
+        active_lessons=[],
+        immutability_guard=SpecImmutabilityGuard(ss, spec),
+        initial_pr=pr,
+        initial_round=1,
+        initial_prev_head_sha=old_head,
+        initial_frozen_ledger=prior_ledger,
+        conflict_reentry_full_and_delta=True,
     )
-    assert out_paused.status == "paused"
-    assert out_paused.reentry_state == state_p
-    assert out_paused.prev_head_sha == old_head
-    assert posted_comments == []
+    assert out1.passed is True
+    assert len(rec.review_calls) == 2
+    assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec.review_calls)
+    assert all(c.prev_head_sha is None for c in rec.review_calls)
+    assert len(posted_comments) == 1
+    r0_persisted = st.list_findings(run1.id, round_num=0)
+    assert len(r0_persisted) == 1 and r0_persisted[0].delta == FindingDelta.FIXED
+    assert st.list_findings(run1.id, round_num=1) == []
 
-    pause_once = False
-    out_resumed = execute_conflict_reentry_review(
-        engine.runtime,
-        reentry_state=state_p,
-        spec=spec,
-        eval_spec=spec,
-        run=run_p,
-        worktree_path=wt,
-        base_sha=base_sha,
-        head_sha=new_head,
-        last_diff=diff_text,
-        changed_files=["app/m.py"],
-        round_num=1,
-        cfg=cfg_lag,
-        prev_head_sha=old_head,
-        frozen_ledger=[],
-        current_pr=lagging_pr,
-        stop_event=None,
-        council_plan=plan,
-        coverage_warnings=cov_p,
-    )
-    assert out_resumed.status == "passed"
-    assert out_resumed.reentry_state is None
-    assert posted_comments == []  # lagging PR head still suppressed!
-
-    # Failed conflict re-entry continues in the unified Council-Fix loop (AutoFix -> r1 Council)
+    # 2. Failed conflict re-entry suppresses unpushed PR comments and converges via AutoFix -> r1
     def _fail_r0_pass_r1(req: ReviewRequest) -> list[ReviewFinding]:
         if req.round_num == 0 and "correctness" in req.run_id:
             return [
@@ -4335,9 +4207,8 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
             ]
         return []
 
+    posted_comments.clear()
     rec_loop = _RecordingReviewRunner(findings_fn=_fail_r0_pass_r1)
-    from forgecruise.engine._coding import SpecImmutabilityGuard
-
     run_loop = st.create_run(
         RunRecord(
             id="run-reentry-loop",
@@ -4370,11 +4241,12 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         cfg=loop_cfg,
         active_lessons=[],
         immutability_guard=SpecImmutabilityGuard(ss, spec),
-        initial_pr=None,
+        initial_pr=pr.model_copy(update={"head_sha": old_head}),
         initial_prev_head_sha=old_head,
         conflict_reentry_full_and_delta=True,
     )
     assert loop_out.passed
+    assert posted_comments == []  # Lagging/unpushed PR suppressed comments during local checks
     # Round 0 conflict re-entry (2 seats) -> AutoFix -> Round 1 Council (2 seats) = 4 DISCOVERY
     assert len(rec_loop.review_calls) == 4
     assert all(c.review_mode == ReviewMode.DISCOVERY for c in rec_loop.review_calls)

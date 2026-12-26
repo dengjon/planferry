@@ -22,7 +22,6 @@ from forgecruise.engine._helpers import (
     _format_fast_verify_failure,
     _format_local_verify_failure,
     _format_verify_failure,
-    _normalize_verify_failure_fingerprint,
     call_with_optional_stop_event,
     elapsed_ms_since,
     render_pr_body,
@@ -1433,22 +1432,20 @@ def handle_verify_failure_and_autofix(
     base_sha: str,
     round_num: int,
     failure_log: str,
-    last_verify_fp: str | None,
     verify_cmd: str,
     zero_change_label: str,
     active_lessons: list[Any],
     immutability_guard: Any,
     cfg: Any,
     stop_event: threading.Event | None = None,
-) -> tuple[bool, RunRecord, int, str | None]:
-    """Run verify stagnation/budget gate and bounded Auto-Fix; return `(ok, run, round, fp)`."""
-    paused_verify, next_fp = check_verify_autofix_gate(
+) -> tuple[bool, RunRecord, int]:
+    """Run verify budget/shutdown gate and bounded Auto-Fix; return `(ok, run, round)`."""
+    paused_verify = check_verify_autofix_gate(
         runtime,
         spec=spec,
         run=run,
         round_num=round_num,
         failure_log=failure_log,
-        last_verify_fp=last_verify_fp,
         verify_cmd=verify_cmd,
         allow_autofix=cfg.allow_autofix,
         max_autofix_rounds=cfg.max_autofix_rounds,
@@ -1456,7 +1453,7 @@ def handle_verify_failure_and_autofix(
         stop_event=stop_event,
     )
     if paused_verify is not None:
-        return False, paused_verify, round_num, next_fp
+        return False, paused_verify, round_num
 
     next_round = round_num + 1
     zero_msg = (
@@ -1482,7 +1479,7 @@ def handle_verify_failure_and_autofix(
         zero_change_msg=zero_msg,
         zero_change_excerpt=failure_log,
     )
-    return ok, run, next_round, next_fp
+    return ok, run, next_round
 
 
 def run_pre_review_fast_verify(
@@ -1498,19 +1495,18 @@ def run_pre_review_fast_verify(
     head_sha: str,
     round_num: int,
     skip_local: bool,
-    last_fast_verify_fp: str | None,
     active_lessons: list[Any],
     immutability_guard: Any,
     cfg: Any,
     stop_event: threading.Event | None = None,
-) -> tuple[str, RunRecord, int, str | None]:
+) -> tuple[str, RunRecord, int]:
     """Run opt-in `fast_verify_cmd` before PR sync & Review, routing failures to Auto-Fix."""
     raw_cmd = cfg.fast_verify_cmd
     fast_cmd = (
         (raw_cmd.strip() or None) if raw_cmd is not None else runtime.resolve_fast_verify_cmd(spec)
     )
     if not fast_cmd or skip_local:
-        return "passed", run, round_num, last_fast_verify_fp
+        return "passed", run, round_num
 
     fv_status, run, failure_log = execute_fast_verify(
         runtime,
@@ -1527,11 +1523,11 @@ def run_pre_review_fast_verify(
         stop_event=stop_event,
     )
     if fv_status == "paused":
-        return "paused", run, round_num, last_fast_verify_fp
+        return "paused", run, round_num
     if fv_status == "passed":
-        return "passed", run, round_num, None
+        return "passed", run, round_num
 
-    ok, run, next_round, next_fp = handle_verify_failure_and_autofix(
+    ok, run, next_round = handle_verify_failure_and_autofix(
         runtime,
         coding_executor,
         spec=spec,
@@ -1542,7 +1538,6 @@ def run_pre_review_fast_verify(
         base_sha=base_sha,
         round_num=round_num,
         failure_log=failure_log,
-        last_verify_fp=last_fast_verify_fp,
         verify_cmd=redact_text(fast_cmd),
         zero_change_label="fast pre-review verification failure",
         active_lessons=active_lessons,
@@ -1550,7 +1545,7 @@ def run_pre_review_fast_verify(
         cfg=cfg,
         stop_event=stop_event,
     )
-    return ("autofixed" if ok else "paused"), run, next_round, next_fp
+    return ("autofixed" if ok else "paused"), run, next_round
 
 
 def handle_convergence_conflict(
@@ -2046,52 +2041,31 @@ def check_verify_autofix_gate(
     run: RunRecord,
     round_num: int,
     failure_log: str,
-    last_verify_fp: str | None,
     verify_cmd: str,
     allow_autofix: bool,
     max_autofix_rounds: int,
     handoff_stage: HandoffStage,
     stop_event: Any | None,
-) -> tuple[RunRecord | None, str | None]:
-    """Return `(paused_run_or_None, next_verify_fp)` for verify stagnation/budget/shutdown."""
-    verify_fp = _normalize_verify_failure_fingerprint(failure_log)
-    if verify_fp and last_verify_fp is not None and verify_fp == last_verify_fp:
-        msg = (
-            "Verify stagnation guard tripped: identical verification/CI failure "
-            f"repeated across consecutive rounds (round {round_num}, "
-            f"fingerprint={verify_fp[:12]})."
-        )
-        return (
-            runtime.pause_cb(
-                spec, run, msg, handoff_stage=handoff_stage, error_excerpt=failure_log
-            ),
-            verify_fp,
-        )
-    next_fp = verify_fp or None
+) -> RunRecord | None:
+    """Return a paused `RunRecord` if verify budget or shutdown trips, else `None`."""
     if not allow_autofix or round_num >= max_autofix_rounds:
         msg = (
             f"Circuit breaker tripped: verification failed after {round_num} "
             f"autofix round(s) ({verify_cmd})."
         )
-        return (
-            runtime.pause_cb(
-                spec, run, msg, handoff_stage=handoff_stage, error_excerpt=failure_log
-            ),
-            next_fp,
+        return runtime.pause_cb(
+            spec, run, msg, handoff_stage=handoff_stage, error_excerpt=failure_log
         )
     if stop_event is not None and stop_event.is_set():
         msg = (
             f"Graceful shutdown requested before starting verify Auto-Fix round "
             f"{round_num + 1} for {spec.id}."
         )
-        return (
-            runtime.pause_cb(
-                spec,
-                run,
-                msg,
-                handoff_stage=handoff_stage,
-                error_excerpt=failure_log or msg,
-            ),
-            next_fp,
+        return runtime.pause_cb(
+            spec,
+            run,
+            msg,
+            handoff_stage=handoff_stage,
+            error_excerpt=failure_log or msg,
         )
-    return None, next_fp
+    return None
