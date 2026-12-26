@@ -15,6 +15,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -745,9 +746,43 @@ def _has_python_src_layout(base_dir: Path) -> bool:
     return False
 
 
+def _editable_origin(metadata: Path, venv: Path) -> Path | None:
+    """Read the local PEP 610 origin without importing the backend's editable finder."""
+    if not (text := _read_bounded_text(metadata, repo_root=venv)):
+        return None
+    try:
+        data = json.loads(text)
+        info = data.get("dir_info") if isinstance(data, dict) else None
+        if not isinstance(info, dict) or info.get("editable") is not True:
+            return None
+        if not isinstance(url := data.get("url"), str):
+            return None
+        parsed = urlsplit(url)
+        if parsed.scheme == "file" and parsed.netloc.lower() in ("", "localhost"):
+            path = Path(unquote(parsed.path))
+            if path.is_absolute():
+                return path
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def _editable_key(stem: str) -> str:
+    """Match normalized distribution names while retaining any version suffix."""
+    name, sep, version = stem.rpartition("-")
+    return re.sub(r"[-_.]+", "_", (name or stem).lower()) + (sep + version if sep else "")
+
+
 def _venv_import_paths(venv: Path) -> Iterator[tuple[str, Path | None]]:
-    """Include literal path additions from inactive environments without running site hooks."""
+    """Include editable origins and literal path additions without running site hooks."""
     for site in (*venv.glob("lib*/python*/site-packages"), venv / "Lib" / "site-packages"):
+        resolved_hooks: set[str] = set()
+        for metadata in sorted(site.glob("*.dist-info/direct_url.json")):
+            if origin := _editable_origin(metadata, venv):
+                yield metadata.parent.name, origin
+                # Only suppress the opaque-hook fallback for this distribution.
+                dist = _editable_key(metadata.parent.stem)
+                resolved_hooks.update((dist, dist.partition("-")[0]))
         for link in sorted((*site.glob("*.pth"), *site.glob("*.egg-link"))):
             text = _read_bounded_text(link, repo_root=venv)
             for raw in (text or "").splitlines():
@@ -755,8 +790,11 @@ def _venv_import_paths(venv: Path) -> Iterator[tuple[str, Path | None]]:
                 if not entry or entry.startswith("#"):
                     continue
                 if entry.startswith(("import ", "import\t")):
-                    # An opaque editable hook cannot be resolved safely before trust.
-                    if entry.split()[1].startswith("__editable__"):
+                    if (
+                        entry.split()[1].startswith("__editable__")
+                        and _editable_key(link.stem.removeprefix("__editable__."))
+                        not in resolved_hooks
+                    ):
                         yield link.name, None
                     continue
                 yield link.name, site / entry

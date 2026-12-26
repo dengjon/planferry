@@ -1037,6 +1037,63 @@ def test_import_path_detects_main_source_but_excludes_nested_worktree(
     assert any("shadow worktree imports" in w and str(repo / "src") in w for w in warnings)
 
 
+@pytest.mark.parametrize("local", [True, False], ids=["worktree", "external"])
+def test_editable_hook_outside_main_sources_is_safe(tmp_path: Path, local: bool) -> None:
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "task"
+    wt.mkdir(parents=True)
+    target = wt if local else tmp_path / "other"
+    target.mkdir(exist_ok=True)
+    site = (wt if local else repo) / ".venv" / "lib" / "python3.12" / "site-packages"
+    dist = site / "demo_pkg-1.0.dist-info"
+    dist.mkdir(parents=True)
+    name = "demo_pkg" if local else "Demo.Pkg"
+    (site / f"__editable__.{name}-1.0.pth").write_text("import __editable___demo_pkg_1_0_finder\n")
+    (dist / "direct_url.json").write_text(
+        json.dumps({"dir_info": {"editable": True}, "url": target.as_uri()})
+    )
+
+    assert check_python_import_shadowing(repo, wt) == []
+
+
+def test_only_matching_editable_metadata_resolves_an_opaque_hook(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    site = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    for name, metadata in (
+        ("other", json.dumps({"dir_info": {"editable": True}, "url": wt.as_uri()})),
+        ("wheel", json.dumps({"dir_info": {"editable": False}, "url": repo.as_uri()})),
+        ("demo", "{"),
+    ):
+        dist = site / f"{name}-1.0.dist-info"
+        dist.mkdir(parents=True)
+        (dist / "direct_url.json").write_text(metadata)
+    (site / "__editable__.demo-1.0.pth").write_text("import __editable___demo_1_0_finder\n")
+
+    warnings = check_python_import_shadowing(repo, wt)
+    assert len(warnings) == 1
+    assert "__editable__.demo-1.0.pth" in warnings[0]
+    assert "shadow worktree imports" in warnings[0]
+
+
+@pytest.mark.parametrize("hook", ["_editable_impl_demo", "_demo_editable_loader"])
+def test_editable_main_repo_is_blocked_regardless_of_backend(tmp_path: Path, hook: str) -> None:
+    repo = tmp_path / "main repo"
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    site = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    dist = site / "demo-1.0.dist-info"
+    dist.mkdir(parents=True)
+    (site / "demo.pth").write_text(f"import {hook}\n")
+    (dist / "direct_url.json").write_text(
+        json.dumps({"dir_info": {"editable": True}, "url": repo.as_uri()})
+    )
+
+    warnings = check_python_import_shadowing(repo, wt)
+    assert any("shadow worktree imports" in w and str(repo) in w for w in warnings)
+
+
 def test_python_import_shadowing_detects_src_pth_pep660_and_egg_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
