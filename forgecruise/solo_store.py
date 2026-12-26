@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import re
-import secrets
 import shutil
 import stat
 import subprocess
@@ -18,6 +16,12 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from forgecruise._safe_files import (
+    atomic_write_bytes_nofollow,
+    ensure_private_dir,
+    read_bytes_nofollow,
+)
+from forgecruise.detect import normalize_runner_name
 from forgecruise.models import (
     ReviewFinding,
     utc_now_iso,
@@ -109,9 +113,7 @@ def normalize_solo_task_id(task_id: str) -> str:
 
 def _task_id_sort_key(task_id: str) -> tuple[int, str]:
     match = SOLO_TASK_ID_PATTERN.match(task_id)
-    if match is None:
-        return (0, task_id)
-    return (int(match.group(1)), task_id)
+    return (int(match.group(1)), task_id) if match is not None else (0, task_id)
 
 
 def compute_goal_sha256(goal: str) -> str:
@@ -121,8 +123,7 @@ def compute_goal_sha256(goal: str) -> str:
 
 def compute_repo_lock_key(canonical_git_common_dir: Path) -> str:
     """Compute the 16-hex-char lock-domain key strictly from canonical `git_common_dir`."""
-    canonical = str(canonical_git_common_dir.resolve())
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(str(canonical_git_common_dir.resolve()).encode("utf-8")).hexdigest()[:16]
 
 
 class SoloTrustRecord(BaseModel):
@@ -159,8 +160,39 @@ class SoloTrustRecord(BaseModel):
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
-        return cleaned or None
+        return value.strip() or None
+
+    def matches(
+        self,
+        *,
+        repo_common_dir: Path,
+        verify_cmd_source: str,
+        verify_cmd: str | None,
+        verify_config_fingerprint: str,
+        coding_runner: str,
+        review_runner: str | None,
+    ) -> bool:
+        """Return True iff this trust record matches all normalized execution settings."""
+        try:
+            stored_common = Path(self.repo_common_dir).resolve()
+            expected_common = repo_common_dir.resolve()
+        except OSError:
+            return False
+        norm_review = (
+            normalize_runner_name(self.review_runner) if self.review_runner is not None else None
+        )
+        expected_review = (
+            normalize_runner_name(review_runner) if review_runner is not None else None
+        )
+        expected_cmd = verify_cmd.strip() or None if verify_cmd is not None else None
+        return (
+            stored_common == expected_common
+            and self.verify_cmd_source == verify_cmd_source.strip()
+            and self.verify_cmd == expected_cmd
+            and self.verify_config_fingerprint == verify_config_fingerprint
+            and normalize_runner_name(self.coding_runner) == normalize_runner_name(coding_runner)
+            and norm_review == expected_review
+        )
 
 
 class SoloTaskRecord(BaseModel):
@@ -314,8 +346,7 @@ def resolve_git_repo_identity(repo_path: Path | str, *, git_bin: str = "git") ->
     common_raw = Path(lines[1])
     if not common_raw.is_absolute():
         common_raw = resolved_cwd / common_raw
-    canonical_git_common_dir = common_raw.resolve()
-    return canonical_repo_root, canonical_git_common_dir
+    return canonical_repo_root, common_raw.resolve()
 
 
 def _expand_user_path(raw: str, *, env: Mapping[str, str]) -> Path:
@@ -373,7 +404,6 @@ def resolve_solo_state_dir(
             canonical_git_common_dir=canonical_git_common_dir,
             label=ENV_SOLO_STATE_DIR,
         )
-        state_dir = (base_dir / "repos" / repo_key).resolve()
     else:
         xdg_raw = (effective_env.get("XDG_STATE_HOME") or "").strip()
         if xdg_raw:
@@ -382,8 +412,8 @@ def resolve_solo_state_dir(
             home_raw = (effective_env.get("HOME") or "").strip()
             home_dir = Path(home_raw).resolve() if home_raw else Path.home().resolve()
             base_dir = home_dir / ".local" / "state" / "forgecruise"
-        state_dir = (base_dir / "repos" / repo_key).resolve()
 
+    state_dir = (base_dir / "repos" / repo_key).resolve()
     _assert_outside_repo(
         state_dir,
         canonical_repo_root=canonical_repo_root,
@@ -407,79 +437,59 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
         raise SoloStoreError(f"Failed to inspect path {path}: {exc}") from exc
 
 
-def _ensure_private_dir(path: Path) -> None:
-    if path.is_symlink():
-        raise SoloStoreError(f"Refusing to use symlinked state directory: {path}")
-    path.mkdir(parents=True, exist_ok=True, mode=SOLO_DIR_MODE)
-    os.chmod(path, SOLO_DIR_MODE)
+def _validate_non_symlink_lock_file(
+    lock_path: Path,
+    *,
+    expected_dir: Path,
+    expected_name: str,
+    label: str,
+) -> Path:
+    lock_stat = _lstat_or_none(lock_path)
+    if lock_stat is not None:
+        if stat.S_ISLNK(lock_stat.st_mode):
+            raise SoloStoreError(f"Refusing to use symlinked {label}: {lock_path}")
+        if not stat.S_ISREG(lock_stat.st_mode):
+            raise SoloStoreError(f"Refusing to use non-regular {label}: {lock_path}")
+    resolved_lock = lock_path.resolve()
+    if resolved_lock != expected_dir / expected_name or not resolved_lock.is_relative_to(
+        expected_dir
+    ):
+        raise SoloStoreError(
+            f"{label.capitalize()} {lock_path} resolved outside {expected_dir}: {resolved_lock}"
+        )
+    return resolved_lock
 
 
-def _fsync_dir(path: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    with contextlib.suppress(OSError):
-        dir_fd = os.open(path, flags)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+def _ensure_solo_dir(path: Path) -> None:
+    try:
+        ensure_private_dir(path, mode=SOLO_DIR_MODE)
+    except ValueError as exc:
+        raise SoloStoreError(str(exc)) from exc
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
-    parent = path.parent
-    _ensure_private_dir(parent)
-    if path.is_symlink():
-        raise SoloStoreError(f"Refusing to overwrite symlinked state file: {path}")
-
-    data = content.encode("utf-8")
-    tmp_path = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(tmp_path, flags, SOLO_FILE_MODE)
-    replaced = False
     try:
-        os.fchmod(fd, SOLO_FILE_MODE)
-        with os.fdopen(fd, "wb") as stream:
-            fd = -1
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_path, path)
-        replaced = True
-        _fsync_dir(parent)
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if not replaced:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+        atomic_write_bytes_nofollow(
+            path,
+            content.encode("utf-8"),
+            file_mode=SOLO_FILE_MODE,
+            dir_mode=SOLO_DIR_MODE,
+            sync_dir=True,
+        )
+    except ValueError as exc:
+        raise SoloStoreError(str(exc)) from exc
 
 
 def _read_private_text(path: Path) -> str | None:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
+    raw, _exists, err = read_bytes_nofollow(path)
+    if err is not None:
+        raise SoloStoreError(f"Refusing to read unsafe state file {path}: {err}")
+    if raw is None:
         return None
-    except OSError as exc:
-        raise SoloStoreError(f"Refusing to read unsafe state file {path}: {exc}") from exc
-
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise SoloStoreError(f"Expected regular state file, got non-regular file: {path}")
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            return stream.read().decode("utf-8")
+        return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SoloStoreError(f"Invalid UTF-8 in solo state file {path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 class SoloStore:
@@ -532,39 +542,35 @@ class SoloStore:
         if self.state_dir.is_symlink():
             raise SoloStoreError(f"Refusing to use symlinked state directory: {self.state_dir}")
         self.state_dir.parent.mkdir(parents=True, exist_ok=True)
-        _ensure_private_dir(self.state_dir)
-        for subdir in (self.tasks_dir, self.locks_dir, self.worktrees_dir, self.caches_dir):
-            _ensure_private_dir(subdir)
+        for directory in (
+            self.state_dir,
+            self.tasks_dir,
+            self.locks_dir,
+            self.worktrees_dir,
+            self.caches_dir,
+        ):
+            _ensure_solo_dir(directory)
 
     def task_path(self, task_id: str) -> Path:
-        normalized = normalize_solo_task_id(task_id)
-        return self.tasks_dir / f"{normalized}.json"
+        return self.tasks_dir / f"{normalize_solo_task_id(task_id)}.json"
 
     def task_lock_path(self, task_id: str) -> Path:
-        normalized = normalize_solo_task_id(task_id)
-        return self.locks_dir / f"{normalized}.lock"
+        return self.locks_dir / f"{normalize_solo_task_id(task_id)}.lock"
 
     def task_cache_dir(self, task_id: str, *, create: bool = False) -> Path:
         """Return the deterministic per-task cache directory (`caches/<task_id>`)."""
-        normalized = normalize_solo_task_id(task_id)
-        cache_dir = self.caches_dir / normalized
+        cache_dir = self.caches_dir / normalize_solo_task_id(task_id)
         if create:
             self.ensure_layout()
-            _ensure_private_dir(cache_dir)
+            _ensure_solo_dir(cache_dir)
         return cache_dir
 
     def task_worktree_dir(self, task_id: str) -> Path:
         """Return the deterministic per-task worktree path (`worktrees/<task_id>`)."""
-        normalized = normalize_solo_task_id(task_id)
-        return self.worktrees_dir / normalized
+        return self.worktrees_dir / normalize_solo_task_id(task_id)
 
     def _discover_l1_orchestrator_locks(self) -> list[Path]:
-        """Discover existing single-repo L1 `orchestrator.lock` paths without creating repo dirs.
-
-        Rejects symlinked `.forgecruise`, `.forgecruise/state`, or `orchestrator.lock` entries
-        fail-closed and verifies the resolved lock path remains strictly inside the
-        non-symlinked `<root>/.forgecruise/state` directory.
-        """
+        """Discover existing single-repo L1 `orchestrator.lock` paths without creating repo dirs."""
         candidate_roots: list[Path] = [self.repo_root]
         if self.repo_common_dir.name == ".git":
             main_root = self.repo_common_dir.parent.resolve()
@@ -602,50 +608,24 @@ class SoloStore:
                     f"{expected_state_dir}: {resolved_state_dir}"
                 )
 
-            l1_lock = l1_state_dir / "orchestrator.lock"
-            l1_lock_stat = _lstat_or_none(l1_lock)
-            if l1_lock_stat is not None:
-                if stat.S_ISLNK(l1_lock_stat.st_mode):
-                    raise SoloStoreError(
-                        f"Refusing to use symlinked L1 orchestrator lock: {l1_lock}"
-                    )
-                if not stat.S_ISREG(l1_lock_stat.st_mode):
-                    raise SoloStoreError(
-                        f"Refusing to use non-regular L1 orchestrator lock: {l1_lock}"
-                    )
-
-            resolved_lock = l1_lock.resolve()
-            if (
-                resolved_lock.parent != resolved_state_dir
-                or resolved_lock != resolved_state_dir / "orchestrator.lock"
-                or not resolved_lock.is_relative_to(resolved_state_dir)
-            ):
-                raise SoloStoreError(
-                    f"L1 orchestrator lock {l1_lock} resolved outside {resolved_state_dir}: "
-                    f"{resolved_lock}"
-                )
+            resolved_lock = _validate_non_symlink_lock_file(
+                l1_state_dir / "orchestrator.lock",
+                expected_dir=resolved_state_dir,
+                expected_name="orchestrator.lock",
+                label="L1 orchestrator lock",
+            )
             discovered[str(resolved_lock)] = resolved_lock
         return [discovered[key] for key in sorted(discovered)]
 
     def _validated_repo_lock_path(self) -> Path:
         if self.state_dir.is_symlink():
             raise SoloStoreError(f"Refusing to use symlinked state directory: {self.state_dir}")
-        repo_lock_stat = _lstat_or_none(self.repo_lock_path)
-        if repo_lock_stat is not None:
-            if stat.S_ISLNK(repo_lock_stat.st_mode):
-                raise SoloStoreError(f"Refusing to use symlinked repo lock: {self.repo_lock_path}")
-            if not stat.S_ISREG(repo_lock_stat.st_mode):
-                raise SoloStoreError(
-                    f"Refusing to use non-regular repo lock: {self.repo_lock_path}"
-                )
-        resolved_state_dir = self.state_dir.resolve()
-        resolved_repo_lock = self.repo_lock_path.resolve()
-        if resolved_repo_lock != resolved_state_dir / "repo.lock":
-            raise SoloStoreError(
-                f"Repo lock {self.repo_lock_path} resolved outside {resolved_state_dir}: "
-                f"{resolved_repo_lock}"
-            )
-        return resolved_repo_lock
+        return _validate_non_symlink_lock_file(
+            self.repo_lock_path,
+            expected_dir=self.state_dir.resolve(),
+            expected_name="repo.lock",
+            label="repo lock",
+        )
 
     def _validated_task_lock_path(self, task_id: str) -> Path:
         normalized = normalize_solo_task_id(task_id)
@@ -653,29 +633,18 @@ class SoloStore:
             raise SoloStoreError(f"Refusing to use symlinked state directory: {self.state_dir}")
         if self.locks_dir.is_symlink():
             raise SoloStoreError(f"Refusing to use symlinked locks directory: {self.locks_dir}")
-        lock_path = self.task_lock_path(normalized)
-        lock_stat = _lstat_or_none(lock_path)
-        if lock_stat is not None:
-            if stat.S_ISLNK(lock_stat.st_mode):
-                raise SoloStoreError(f"Refusing to use symlinked task lock: {lock_path}")
-            if not stat.S_ISREG(lock_stat.st_mode):
-                raise SoloStoreError(f"Refusing to use non-regular task lock: {lock_path}")
-        expected_locks_dir = self.state_dir.resolve() / "locks"
-        resolved_lock = lock_path.resolve()
-        if resolved_lock != expected_locks_dir / f"{normalized}.lock":
-            raise SoloStoreError(
-                f"Task lock {lock_path} resolved outside {expected_locks_dir}: {resolved_lock}"
-            )
-        return resolved_lock
+        return _validate_non_symlink_lock_file(
+            self.task_lock_path(normalized),
+            expected_dir=self.state_dir.resolve() / "locks",
+            expected_name=f"{normalized}.lock",
+            label="task lock",
+        )
 
     def repo_lock_paths(self) -> list[Path]:
         """Return the deterministic sorted lock paths coordinated by `repo_lock()`."""
-        paths: dict[str, Path] = {}
-        resolved_repo_lock = self._validated_repo_lock_path()
-        paths[str(resolved_repo_lock)] = resolved_repo_lock
-        for l1_lock in self._discover_l1_orchestrator_locks():
-            paths[str(l1_lock)] = l1_lock
-        return [paths[key] for key in sorted(paths)]
+        all_paths = [self._validated_repo_lock_path(), *self._discover_l1_orchestrator_locks()]
+        unique = {str(path): path for path in all_paths}
+        return [unique[key] for key in sorted(unique)]
 
     def repo_lock(
         self,
@@ -683,17 +652,11 @@ class SoloStore:
         mode: str = "solo",
         skip_if_locked: bool = False,
     ) -> ProcessFileLockSet:
-        """Return a deadlock-free `ProcessFileLockSet` coordinating repo and L1 locks.
-
-        Acquires `<repo-state>/repo.lock` and (when present in a single-repo L1 project)
-        `<repo_root>/.forgecruise/state/orchestrator.lock` strictly in sorted canonical path
-        order, preserving `ProcessFileLock -> merge_branch -> git_admin -> store` ordering.
-        """
+        """Return a deadlock-free `ProcessFileLockSet` coordinating repo and L1 locks."""
         self.ensure_layout()
-        ordered = [(str(path), path) for path in self.repo_lock_paths()]
         return ProcessFileLockSet(
             workspace_lock_path=None,
-            project_lock_paths=ordered,
+            project_lock_paths=[(str(path), path) for path in self.repo_lock_paths()],
             mode=mode,
             skip_if_locked=skip_if_locked,
         )
@@ -736,20 +699,24 @@ class SoloStore:
     def next_task_id(self) -> str:
         """Allocate the next monotonic `SOLO-NNN` task identifier."""
         highest = 0
-        if self.tasks_dir.is_dir():
-            for entry in self.tasks_dir.iterdir():
-                if entry.name.startswith(".") or entry.suffix != ".json":
-                    continue
-                match = SOLO_TASK_ID_PATTERN.match(entry.stem)
-                if match is not None:
-                    highest = max(highest, int(match.group(1)))
-        for aux_dir in (self.locks_dir, self.worktrees_dir, self.caches_dir):
-            if not aux_dir.is_dir():
+        scan_specs: tuple[tuple[Path, str | None], ...] = (
+            (self.tasks_dir, ".json"),
+            (self.locks_dir, ".lock"),
+            (self.worktrees_dir, None),
+            (self.caches_dir, None),
+        )
+        for directory, expected_suffix in scan_specs:
+            if not directory.is_dir():
                 continue
-            for entry in aux_dir.iterdir():
+            for entry in directory.iterdir():
                 if entry.name.startswith("."):
                     continue
-                stem = entry.stem if entry.suffix == ".lock" else entry.name
+                if expected_suffix is not None:
+                    if entry.suffix != expected_suffix:
+                        continue
+                    stem = entry.stem
+                else:
+                    stem = entry.name
                 match = SOLO_TASK_ID_PATTERN.match(stem)
                 if match is not None:
                     highest = max(highest, int(match.group(1)))
@@ -764,8 +731,7 @@ class SoloStore:
         """Atomically persist a validated `SoloTaskRecord` with `0o600` permissions."""
         self.ensure_layout()
         record = task.model_copy(update={"updated_at": utc_now_iso()}) if touch_updated_at else task
-        payload = record.model_dump_json(indent=2) + "\n"
-        _atomic_write_text(self.task_path(record.task_id), payload)
+        _atomic_write_text(self.task_path(record.task_id), record.model_dump_json(indent=2) + "\n")
         return record
 
     def get_task(self, task_id: str) -> SoloTaskRecord | None:
@@ -789,22 +755,18 @@ class SoloStore:
         """List persisted `SoloTaskRecord`s in deterministic numeric `SOLO-NNN` order."""
         if not self.tasks_dir.is_dir():
             return []
-
-        task_ids: list[str] = []
-        for entry in self.tasks_dir.iterdir():
-            if entry.name.startswith(".") or entry.suffix != ".json":
-                continue
-            if SOLO_TASK_ID_PATTERN.match(entry.stem):
-                task_ids.append(entry.stem)
-
+        task_ids = [
+            entry.stem
+            for entry in self.tasks_dir.iterdir()
+            if not entry.name.startswith(".")
+            and entry.suffix == ".json"
+            and SOLO_TASK_ID_PATTERN.match(entry.stem)
+        ]
         records: list[SoloTaskRecord] = []
         for task_id in sorted(task_ids, key=_task_id_sort_key):
             record = self.get_task(task_id)
-            if record is None:
-                continue
-            if not include_terminal and record.status.is_terminal:
-                continue
-            records.append(record)
+            if record is not None and (include_terminal or not record.status.is_terminal):
+                records.append(record)
         return records
 
     def load_trust(self) -> SoloTrustRecord | None:
@@ -827,8 +789,7 @@ class SoloStore:
             )
         self.ensure_layout()
         normalized = record.model_copy(update={"repo_common_dir": str(self.repo_common_dir)})
-        payload = normalized.model_dump_json(indent=2) + "\n"
-        _atomic_write_text(self.trust_path, payload)
+        _atomic_write_text(self.trust_path, normalized.model_dump_json(indent=2) + "\n")
         return normalized
 
     def matches_trust(
@@ -846,44 +807,42 @@ class SoloStore:
         stored = self.load_trust()
         if stored is None:
             return False
-        if Path(stored.repo_common_dir).resolve() != self.repo_common_dir:
+        try:
+            if Path(stored.repo_common_dir).resolve() != self.repo_common_dir:
+                return False
+        except OSError:
             return False
 
         if candidate is not None:
-            expected_common_dir = Path(candidate.repo_common_dir).resolve()
-            expected_source = candidate.verify_cmd_source
-            expected_cmd = candidate.verify_cmd
-            expected_fp = candidate.verify_config_fingerprint
-            expected_coding = candidate.coding_runner
-            expected_review = candidate.review_runner
-        else:
-            if (
-                verify_cmd_source is None
-                or verify_config_fingerprint is None
-                or coding_runner is None
-            ):
-                raise SoloStoreError(
-                    "matches_trust requires either a SoloTrustRecord candidate or "
-                    "verify_cmd_source, verify_config_fingerprint, and coding_runner."
-                )
-            expected_common_dir = (
-                Path(repo_common_dir).resolve()
-                if repo_common_dir is not None
-                else self.repo_common_dir
+            expected_common = Path(candidate.repo_common_dir).resolve()
+            if expected_common != self.repo_common_dir:
+                return False
+            return stored.matches(
+                repo_common_dir=expected_common,
+                verify_cmd_source=candidate.verify_cmd_source,
+                verify_cmd=candidate.verify_cmd,
+                verify_config_fingerprint=candidate.verify_config_fingerprint,
+                coding_runner=candidate.coding_runner,
+                review_runner=candidate.review_runner,
             )
-            expected_source = verify_cmd_source.strip()
-            expected_cmd = verify_cmd.strip() or None if verify_cmd is not None else None
-            expected_fp = verify_config_fingerprint
-            expected_coding = coding_runner.strip()
-            expected_review = review_runner.strip() or None if review_runner is not None else None
 
-        return (
-            expected_common_dir == self.repo_common_dir
-            and stored.verify_cmd_source == expected_source
-            and stored.verify_cmd == expected_cmd
-            and stored.verify_config_fingerprint == expected_fp
-            and stored.coding_runner == expected_coding
-            and stored.review_runner == expected_review
+        if verify_cmd_source is None or verify_config_fingerprint is None or coding_runner is None:
+            raise SoloStoreError(
+                "matches_trust requires either a SoloTrustRecord candidate or "
+                "verify_cmd_source, verify_config_fingerprint, and coding_runner."
+            )
+        expected_common = (
+            Path(repo_common_dir).resolve() if repo_common_dir is not None else self.repo_common_dir
+        )
+        if expected_common != self.repo_common_dir:
+            return False
+        return stored.matches(
+            repo_common_dir=expected_common,
+            verify_cmd_source=verify_cmd_source,
+            verify_cmd=verify_cmd,
+            verify_config_fingerprint=verify_config_fingerprint,
+            coding_runner=coding_runner,
+            review_runner=review_runner,
         )
 
     @staticmethod
@@ -893,26 +852,7 @@ class SoloStore:
         )
 
     def reconcile_tasks(self, sandbox: LocalAncestorChecker) -> list[SoloTaskRecord]:
-        """Deterministically reconcile interrupted `RUNNING` and `MERGING`/`cleanup_pending` tasks.
-
-        For each candidate task, acquires the per-task OS flock non-blockingly
-        (`mode="solo_reconcile"`, `skip_if_locked=True`), re-reads the task record while
-        holding the lock, and persists any state transition before releasing the lock:
-
-        - Any `RUNNING` task whose per-task OS flock is not held transitions to
-          `NEEDS_ATTENTION` (`failure_reason="Interrupted before completion"`), preserving
-          its worktree.
-        - Any `MERGING` task (or `MERGED` task with `cleanup_pending=True`) whose per-task
-          lock is not held inspects Git truth via
-          `sandbox.is_local_ancestor(head_sha, base_branch)`:
-          - If `head_sha` is already an ancestor of `base_branch`, solidifies `status=MERGED`,
-            `merged_sha=head_sha`, `cleanup_pending=True` (ready for idempotent cleanup retry).
-          - Otherwise, for interrupted `MERGING` (or unmerged `cleanup_pending` without a merged
-            commit on `base_branch`), restores safe `NEEDS_ATTENTION` with an explicit diagnostic
-            while preserving the worktree.
-
-        Returns the list of reconciled (updated) `SoloTaskRecord`s.
-        """
+        """Reconcile interrupted `RUNNING` and `MERGING`/`cleanup_pending` tasks."""
         reconciled: list[SoloTaskRecord] = []
 
         for record in self.list_tasks(include_terminal=True):
@@ -932,47 +872,44 @@ class SoloStore:
                     continue
 
                 if fresh.status == SoloTaskStatus.RUNNING:
-                    updated = self.save_task(
-                        fresh.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "failure_reason": "Interrupted before completion",
-                            }
+                    reconciled.append(
+                        self.save_task(
+                            fresh.model_copy(
+                                update={
+                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                    "failure_reason": "Interrupted before completion",
+                                }
+                            )
                         )
                     )
-                    reconciled.append(updated)
                     continue
 
                 head_sha = (fresh.head_sha or "").strip() or None
                 merged_sha = (fresh.merged_sha or "").strip() or None
-                head_is_ancestor = bool(
-                    head_sha is not None and sandbox.is_local_ancestor(head_sha, fresh.base_branch)
-                )
-
-                if head_is_ancestor and head_sha is not None:
+                if head_sha is not None and sandbox.is_local_ancestor(head_sha, fresh.base_branch):
                     target_merged_sha = (
                         merged_sha
                         if fresh.status == SoloTaskStatus.MERGED and merged_sha is not None
                         else head_sha
                     )
-                    needs_update = (
+                    if (
                         fresh.status != SoloTaskStatus.MERGED
                         or fresh.merged_sha != target_merged_sha
                         or not fresh.cleanup_pending
                         or fresh.failure_reason is not None
-                    )
-                    if needs_update:
-                        updated = self.save_task(
-                            fresh.model_copy(
-                                update={
-                                    "status": SoloTaskStatus.MERGED,
-                                    "merged_sha": target_merged_sha,
-                                    "cleanup_pending": True,
-                                    "failure_reason": None,
-                                }
+                    ):
+                        reconciled.append(
+                            self.save_task(
+                                fresh.model_copy(
+                                    update={
+                                        "status": SoloTaskStatus.MERGED,
+                                        "merged_sha": target_merged_sha,
+                                        "cleanup_pending": True,
+                                        "failure_reason": None,
+                                    }
+                                )
                             )
                         )
-                        reconciled.append(updated)
                     continue
 
                 if (
@@ -982,38 +919,37 @@ class SoloStore:
                     and sandbox.is_local_ancestor(merged_sha, fresh.base_branch)
                 ):
                     if fresh.failure_reason is not None:
-                        updated = self.save_task(fresh.model_copy(update={"failure_reason": None}))
-                        reconciled.append(updated)
+                        reconciled.append(
+                            self.save_task(fresh.model_copy(update={"failure_reason": None}))
+                        )
                     continue
 
                 if fresh.status == SoloTaskStatus.MERGING:
-                    if head_sha is not None:
-                        diagnostic = (
-                            f"Interrupted during merge before {fresh.base_branch} advanced "
-                            f"to {head_sha}; worktree preserved for inspection or retry."
-                        )
-                    else:
-                        diagnostic = (
-                            f"Interrupted during merge without a pinned head_sha for "
-                            f"{fresh.base_branch}; worktree preserved for inspection."
-                        )
+                    diagnostic = (
+                        f"Interrupted during merge before {fresh.base_branch} advanced "
+                        f"to {head_sha}; worktree preserved for inspection or retry."
+                        if head_sha is not None
+                        else f"Interrupted during merge without a pinned head_sha for "
+                        f"{fresh.base_branch}; worktree preserved for inspection."
+                    )
                 else:
                     diagnostic = (
                         f"Cleanup halted: commit is not an ancestor of {fresh.base_branch}; "
                         "worktree preserved for inspection."
                     )
 
-                updated = self.save_task(
-                    fresh.model_copy(
-                        update={
-                            "status": SoloTaskStatus.NEEDS_ATTENTION,
-                            "merged_sha": None,
-                            "cleanup_pending": False,
-                            "failure_reason": diagnostic,
-                        }
+                reconciled.append(
+                    self.save_task(
+                        fresh.model_copy(
+                            update={
+                                "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                "merged_sha": None,
+                                "cleanup_pending": False,
+                                "failure_reason": diagnostic,
+                            }
+                        )
                     )
                 )
-                reconciled.append(updated)
 
         return reconciled
 

@@ -1,22 +1,4 @@
-"""Minimal zero-config L0 Solo CLI (`do`, `tasks`, `diff`, `merge`, `drop`).
-
-This module delivers the ultra-low-friction L0 Solo command surface on top of:
-- `forgecruise.detect` (`detect_solo_environment`)
-- `forgecruise.solo_store` (`SoloStore`, `SoloTaskRecord`, `SoloTrustRecord`)
-- `forgecruise.solo` (`SoloTaskRunner`, `SoloLander`, `SoloRunOptions`)
-- `forgecruise.projections` (`redact_text`, `redact_payload`)
-
-Design invariants:
-- Zero mutations to target repository working trees or L1–L4 stores.
-- Explicit `--file` vs positional `GOAL` separation (never guesses file paths or auto-executes
-  commands parsed from task files).
-- Explicit trust gate for repo-sourced verify commands and auto-approving providers (`agy`),
-  prompting transparently on TTY and failing closed on non-TTY/CI without explicit consent.
-- Independent `stderr` daemon timer heartbeat (never blocked by buffered child stdout, never
-  mixed into `stdout`).
-- Strict single-JSON-object `stdout` discipline in `--json` mode across all success and error
-  paths, with uniform secret redaction.
-"""
+"""Minimal zero-config L0 Solo CLI (`do`, `tasks`, `diff`, `merge`, `drop`)."""
 
 from __future__ import annotations
 
@@ -47,6 +29,7 @@ from forgecruise.detect import (
     DetectedSoloEnvironment,
     build_probe_env,
     detect_solo_environment,
+    normalize_runner_name,
 )
 from forgecruise.models import ReasoningEffort, validate_relative_repo_path
 from forgecruise.projections import redact_payload, redact_text
@@ -69,6 +52,10 @@ from forgecruise.solo import (
     SoloTaskRunner,
     SoloTrustError,
     compute_verify_config_fingerprint,
+    evaluate_solo_trust_requirement,
+    merge_solo_protected_paths,
+    resolve_solo_runners,
+    resolve_solo_verify,
 )
 from forgecruise.solo_store import (
     OrchestratorLockError,
@@ -85,7 +72,6 @@ PANEL_CORE_SOLO = "Core Solo (Zero-Config)"
 
 DEFAULT_HEARTBEAT_TICK_SEC: float = 1.5
 _MAX_GOAL_FILE_BYTES: int = 2 * 1024 * 1024
-_UNTRUSTED_FREE_VERIFY_SOURCES: frozenset[str] = frozenset({"none", "cli", "user"})
 _SUPPORTED_SOLO_RUNNERS: frozenset[str] = frozenset(
     {RunnerKind.CODEX.value, RunnerKind.ANTIGRAVITY.value, RunnerKind.MOCK.value}
 )
@@ -119,8 +105,7 @@ SoloJsonOpt = Annotated[
 
 def _emit_json(payload: Any) -> None:
     """Emit strictly one redacted JSON object to stdout."""
-    redacted = redact_payload(payload)
-    typer.echo(json.dumps(redacted, indent=2, ensure_ascii=False))
+    typer.echo(json.dumps(redact_payload(payload), indent=2, ensure_ascii=False))
 
 
 def _fail(
@@ -134,11 +119,7 @@ def _fail(
     """Emit a redacted failure (single JSON object in `--json` mode, stderr otherwise) and exit."""
     clean = redact_text(message)
     if json_mode:
-        payload: dict[str, Any] = {
-            "ok": False,
-            "error": clean,
-            "exit_code": exit_code,
-        }
+        payload: dict[str, Any] = {"ok": False, "error": clean, "exit_code": exit_code}
         if error_code is not None:
             payload["error_code"] = error_code
         if details:
@@ -173,11 +154,9 @@ def _normalize_runner_option(raw: str | None, *, flag_name: str) -> str | None:
     """Normalize and strictly validate a Solo `--agent` / `--reviewer` runner option."""
     if raw is None:
         return None
-    cleaned = raw.strip().lower()
+    cleaned = normalize_runner_name(raw)
     if not cleaned:
         raise SoloPreconditionError(f"{flag_name} cannot be empty.")
-    if cleaned == "agy":
-        cleaned = RunnerKind.ANTIGRAVITY.value
     if cleaned == RunnerKind.ORCA.value:
         raise SoloPreconditionError(
             f"`orca` is not supported for {flag_name} in L0 Solo mode; "
@@ -207,13 +186,10 @@ def _read_goal_from_file(file_path: Path) -> str:
         raise SoloPreconditionError(
             f"Goal file {expanded} exceeds maximum allowed size ({_MAX_GOAL_FILE_BYTES} bytes)."
         )
-
     try:
-        content = expanded.read_text(encoding="utf-8")
+        cleaned = expanded.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError) as exc:
         raise SoloPreconditionError(f"Failed to read UTF-8 goal file {expanded}: {exc}") from exc
-
-    cleaned = content.strip()
     if not cleaned:
         raise SoloPreconditionError(f"Goal file is empty: {expanded}")
     return cleaned
@@ -221,11 +197,9 @@ def _read_goal_from_file(file_path: Path) -> str:
 
 def _validate_path_rules(values: Sequence[str] | None, *, flag_name: str) -> list[str]:
     """Validate and deduplicate repeatable path guard options."""
-    if not values:
-        return []
     result: list[str] = []
     seen: set[str] = set()
-    for raw in values:
+    for raw in values or ():
         try:
             validated = validate_relative_repo_path(raw)
         except ValueError as exc:
@@ -236,112 +210,12 @@ def _validate_path_rules(values: Sequence[str] | None, *, flag_name: str) -> lis
     return result
 
 
-def _resolve_solo_runners(
-    *,
-    agent: str | None,
-    reviewer: str | None,
-    env: DetectedSoloEnvironment,
-) -> tuple[str, str]:
-    """Resolve `(coding_runner, review_runner)` matching `SoloTaskRunner._resolve_runner_names`."""
-    if agent is not None:
-        coding_name = agent
-    elif env.recommended_runner is not None:
-        coding_name = (
-            RunnerKind.ANTIGRAVITY.value
-            if env.recommended_runner.strip().lower() == "agy"
-            else env.recommended_runner.strip().lower()
-        )
-    else:
-        raise SoloPreconditionError(
-            "No available coding runner detected. Install `codex` or `agy`, or pass "
-            "`--agent <codex|antigravity|mock>` explicitly."
-        )
-
-    if reviewer is not None:
-        review_name = reviewer
-    elif coding_name == RunnerKind.MOCK.value:
-        review_name = RunnerKind.MOCK.value
-    elif env.recommended_review_runner is not None:
-        review_name = (
-            RunnerKind.ANTIGRAVITY.value
-            if env.recommended_review_runner.strip().lower() == "agy"
-            else env.recommended_review_runner.strip().lower()
-        )
-    else:
-        review_name = coding_name
-
-    return coding_name, review_name
-
-
-def _resolve_solo_verify(
-    *,
-    verify: str | None,
-    no_verify: bool,
-    env: DetectedSoloEnvironment,
-) -> tuple[str | None, str]:
-    """Resolve `(verify_cmd, verify_cmd_source)` matching `SoloTaskRunner`."""
-    if no_verify:
-        return None, "none"
-    if verify is not None:
-        cleaned = verify.strip()
-        if not cleaned:
-            raise SoloPreconditionError(
-                "`--verify` command cannot be empty; use `--no-verify` to skip verification."
-            )
-        return cleaned, "cli"
-    if env.explicit_verify_cmd:
-        return env.explicit_verify_cmd, ".forgecruise/config.yaml"
-    if env.recommended_verify is not None:
-        return env.recommended_verify.command, env.recommended_verify.source
-    return None, "none"
-
-
-def _runner_requires_consent(runner_name: str | None, env: DetectedSoloEnvironment) -> bool:
-    if runner_name is None:
-        return False
-    if runner_name == RunnerKind.ANTIGRAVITY.value:
-        return True
-    caps = env.runner_capabilities.get(runner_name)
-    return bool(caps is not None and caps.requires_explicit_consent)
-
-
-def _trust_record_matches(
-    candidate: SoloTrustRecord,
-    *,
-    repo_common_dir: Path,
-    verify_cmd_source: str,
-    verify_cmd: str | None,
-    verify_config_fingerprint: str,
-    coding_runner: str,
-    review_runner: str | None,
-) -> bool:
-    try:
-        candidate_common = Path(candidate.repo_common_dir).resolve()
-    except OSError:
-        return False
-
-    def _norm(name: str | None) -> str | None:
-        if name is None:
-            return None
-        low = name.strip().lower()
-        return RunnerKind.ANTIGRAVITY.value if low == "agy" else low
-
-    return (
-        candidate_common == repo_common_dir.resolve()
-        and candidate.verify_cmd_source == verify_cmd_source
-        and candidate.verify_cmd == verify_cmd
-        and candidate.verify_config_fingerprint == verify_config_fingerprint
-        and _norm(candidate.coding_runner) == _norm(coding_runner)
-        and _norm(candidate.review_runner) == _norm(review_runner)
-    )
-
-
-def _format_guard_list(paths: Sequence[str], *, empty_label: str) -> str:
-    if not paths:
+def _format_list(items: Sequence[str], *, empty_label: str = "none", limit: int = 8) -> str:
+    if not items:
         return empty_label
-    if len(paths) <= 4:
-        return ", ".join(paths)
-    return f"{', '.join(paths[:4])} (+{len(paths) - 4} more)"
+    if len(items) <= limit:
+        return ", ".join(items)
+    return f"{', '.join(items[:limit])} (+{len(items) - limit} more)"
 
 
 def _emit_startup_summary(
@@ -364,35 +238,26 @@ def _emit_startup_summary(
         " [dirty main worktree: branching cleanly from committed HEAD]" if is_dirty else ""
     )
     redacted_verify = redact_text(verify_cmd) if verify_cmd else "none (unverified)"
-    allow_str = _format_guard_list(allowed_paths, empty_label="* (unrestricted)")
-    protect_str = _format_guard_list(protected_paths, empty_label="none")
-    auth_str = _format_guard_list(authorized_protected_paths, empty_label="none")
-
-    line1 = redact_text(
-        f"Solo repo: {repo_root.name} @ {base_branch} ({base_sha[:12]}){dirty_notice}"
-    )
-    line2 = redact_text(
-        f"Runners: coding={coding_runner}, review={review_runner} | "
-        f"Verify: {redacted_verify} (source: {verify_cmd_source})"
-    )
-    line3 = redact_text(
-        f"Guards: allow={allow_str} | protect={protect_str} | authorize-protected={auth_str}"
+    lines = (
+        redact_text(f"Solo repo: {repo_root.name} @ {base_branch} ({base_sha[:12]}){dirty_notice}"),
+        redact_text(
+            f"Runners: coding={coding_runner}, review={review_runner} | "
+            f"Verify: {redacted_verify} (source: {verify_cmd_source})"
+        ),
+        redact_text(
+            f"Guards: allow={_format_list(allowed_paths, empty_label='* (unrestricted)', limit=4)} "
+            f"| protect={_format_list(protected_paths, limit=4)} "
+            f"| authorize-protected={_format_list(authorized_protected_paths, limit=4)}"
+        ),
     )
 
     if _is_stderr_tty(json_mode=json_mode):
-        err_console.print(f"[bold cyan]{rich_escape(line1)}[/bold cyan]")
-        err_console.print(f"[dim]{rich_escape(line2)}[/dim]")
-        err_console.print(f"[dim]{rich_escape(line3)}[/dim]")
+        err_console.print(f"[bold cyan]{rich_escape(lines[0])}[/bold cyan]")
+        err_console.print(f"[dim]{rich_escape(lines[1])}[/dim]")
+        err_console.print(f"[dim]{rich_escape(lines[2])}[/dim]")
     else:
-        stream = sys.stderr
-        stream.write(f"{line1}\n{line2}\n{line3}\n")
-        stream.flush()
-
-
-def _provider_summary(coding_runner: str, review_runner: str) -> str:
-    if coding_runner == review_runner:
-        return coding_runner
-    return f"coding={coding_runner}, review={review_runner}"
+        sys.stderr.write("\n".join(lines) + "\n")
+        sys.stderr.flush()
 
 
 def _enforce_cli_trust_gate(
@@ -409,22 +274,19 @@ def _enforce_cli_trust_gate(
     explicit_verify_flag: bool,
     json_mode: bool,
 ) -> tuple[SoloTrustRecord | None, bool]:
-    """Evaluate trust/consent transparently on TTY and fail closed on non-TTY/CI.
-
-    Returns `(effective_trust_record, explicit_runner_consent)`.
-    """
-    stored = store.load_trust()
-    trust_matched = stored is not None and _trust_record_matches(
-        stored,
+    """Evaluate trust/consent transparently on TTY and fail closed on non-TTY/CI."""
+    assessment = evaluate_solo_trust_requirement(
         repo_common_dir=store.repo_common_dir,
-        verify_cmd_source=verify_cmd_source,
-        verify_cmd=verify_cmd,
-        verify_config_fingerprint=verify_config_fingerprint,
+        trust_record=store.load_trust(),
+        capabilities=env.runner_capabilities,
         coding_runner=coding_runner,
         review_runner=review_runner,
+        verify_cmd=verify_cmd,
+        verify_cmd_source=verify_cmd_source,
+        verify_config_fingerprint=verify_config_fingerprint,
     )
-    if trust_matched:
-        return stored, True
+    if assessment.trust_matched:
+        return assessment.matched_record, True
 
     candidate = SoloTrustRecord(
         repo_common_dir=str(store.repo_common_dir),
@@ -434,31 +296,27 @@ def _enforce_cli_trust_gate(
         coding_runner=coding_runner,
         review_runner=review_runner,
     )
-
     if trust_repo:
-        saved = store.save_trust(candidate)
-        return saved, True
+        return store.save_trust(candidate), True
 
-    is_repo_sourced_verify = (
-        verify_cmd is not None and verify_cmd_source not in _UNTRUSTED_FREE_VERIFY_SOURCES
+    is_repo_sourced_verify = assessment.is_repo_sourced_verify
+    needs_runner_consent = assessment.needs_runner_consent
+    uses_external_provider = (
+        coding_runner != RunnerKind.MOCK.value or review_runner != RunnerKind.MOCK.value
     )
-    needs_runner_consent = _runner_requires_consent(coding_runner, env) or _runner_requires_consent(
-        review_runner, env
-    )
-    uses_external_provider = coding_runner != RunnerKind.MOCK.value or (
-        review_runner != RunnerKind.MOCK.value
-    )
-
-    requires_gate = (
+    if not (
         is_repo_sourced_verify
         or needs_runner_consent
         or (uses_external_provider and not (explicit_agent_flag and explicit_verify_flag))
-    )
-    if not requires_gate:
+    ):
         return None, False
 
     redacted_cmd = redact_text(verify_cmd) if verify_cmd else "(none)"
-    providers = _provider_summary(coding_runner, review_runner)
+    providers = (
+        coding_runner
+        if coding_runner == review_runner
+        else f"coding={coding_runner}, review={review_runner}"
+    )
     reasons: list[str] = []
     if is_repo_sourced_verify:
         reasons.append(f"repo-sourced verify command from `{verify_cmd_source}`")
@@ -469,10 +327,9 @@ def _enforce_cli_trust_gate(
     reason_text = "; ".join(reasons)
 
     if not _is_interactive_tty(json_mode=json_mode):
-        hint_parts = ["pass `--trust-repo` to approve and persist in trust.json"]
+        hint = "pass `--trust-repo` to approve and persist in trust.json"
         if is_repo_sourced_verify and not needs_runner_consent:
-            hint_parts.append("or override with `--verify <cmd>` / `--no-verify`")
-        hint = ", ".join(hint_parts)
+            hint += ", or override with `--verify <cmd>` / `--no-verify`"
         raise SoloTrustError(
             f"Trust approval required ({reason_text}). "
             f"Verify command: `{redacted_cmd}` (source: `{verify_cmd_source}`). "
@@ -480,7 +337,6 @@ def _enforce_cli_trust_gate(
             f"Non-interactive mode cannot prompt; {hint}."
         )
 
-    # Interactive TTY confirmation strictly on stderr (never touching stdout).
     notice_lines = [
         f"Trust approval required before running in {store.repo_root.name}:",
         f"  Reason:         {reason_text}",
@@ -506,11 +362,10 @@ def _enforce_cli_trust_gate(
         end="",
     )
     try:
-        answer = sys.stdin.readline()
+        choice = sys.stdin.readline().strip().lower()
     except KeyboardInterrupt as exc:
         raise SoloTrustError("Trust prompt cancelled by user.") from exc
 
-    choice = answer.strip().lower()
     if choice in {"a", "always"}:
         saved = store.save_trust(candidate)
         err_console.print(
@@ -538,7 +393,6 @@ def _install_stop_signal_handlers(stop_event: threading.Event) -> Iterator[None]
         with suppress(ValueError, OSError):
             previous[sig] = signal.getsignal(sig)
             signal.signal(sig, _on_signal)
-
     try:
         yield
     finally:
@@ -559,7 +413,6 @@ def _count_worktree_changed_files(
     resolved_git = git_bin or shutil.which("git") or "/usr/bin/git"
     env = build_probe_env()
     changed: set[str] = set()
-
     base_args = [
         resolved_git,
         "--no-optional-locks",
@@ -578,10 +431,9 @@ def _count_worktree_changed_files(
                 supervise=False,
             )
             if not diff_res.timed_out and diff_res.returncode == 0:
-                for line in diff_res.stdout.splitlines():
-                    cleaned = line.strip()
-                    if cleaned:
-                        changed.add(cleaned)
+                changed.update(
+                    line.strip() for line in diff_res.stdout.splitlines() if line.strip()
+                )
 
     with suppress(OSError, ValueError):
         status_res = run_subprocess_bounded(
@@ -600,16 +452,11 @@ def _count_worktree_changed_files(
                     path_part = path_part.split(" -> ", 1)[1].strip()
                 if path_part:
                     changed.add(path_part)
-
     return len(changed)
 
 
 class _SoloStderrHeartbeat:
-    """Independent control-plane daemon timer emitting deterministic progress strictly on `stderr`.
-
-    Never relies on child runner stdout flushing, never writes to `stdout`, and joins its daemon
-    thread cleanly in `stop()`.
-    """
+    """Control-plane daemon timer emitting deterministic progress strictly on `stderr`."""
 
     def __init__(
         self,
@@ -624,7 +471,6 @@ class _SoloStderrHeartbeat:
         self._store = store
         self._base_sha = base_sha
         self._total_budget_sec = max(1.0, float(total_budget_sec))
-        self._json_mode = json_mode
         self._tick_interval_sec = max(0.02, float(tick_interval_sec))
         self._stderr_stream: TextIO = stderr_stream or sys.stderr
         self._use_live = _is_stderr_tty(json_mode=json_mode) and stderr_stream is None
@@ -634,16 +480,14 @@ class _SoloStderrHeartbeat:
         self._render_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._start_monotonic = time.monotonic()
-
         self._task_id: str | None = None
-        self._phase: str = "init"
-        self._round_num: int = 0
+        self._phase = "init"
+        self._round_num = 0
         self._worktree_path: Path | None = None
-        self._changed_files_count: int = 0
-
+        self._changed_files_count = 0
         self._thread: threading.Thread | None = None
         self._live: Live | None = None
-        self._tick_count: int = 0
+        self._tick_count = 0
 
     @property
     def tick_count(self) -> int:
@@ -660,12 +504,11 @@ class _SoloStderrHeartbeat:
 
         remaining = max(0.0, self._total_budget_sec - elapsed)
         stage_label = f"{phase}(r{round_num})" if round_num > 0 else phase
-        raw = (
+        return redact_text(
             f"[solo] {task_label} | stage={stage_label} | "
             f"elapsed={int(elapsed)}s/{int(round(self._total_budget_sec))}s "
             f"(rem {int(remaining)}s) | changed={changed_count} file(s)"
         )
-        return redact_text(raw)
 
     def _refresh_changed_count(self) -> None:
         with self._lock:
@@ -691,7 +534,6 @@ class _SoloStderrHeartbeat:
                     self._stderr_stream.flush()
 
     def on_progress(self, event: SoloProgressEvent) -> None:
-        """Receive phase transition events from `SoloTaskRunner`."""
         with self._lock:
             self._task_id = event.task_id
             self._phase = event.phase
@@ -747,61 +589,55 @@ class _SoloStderrHeartbeat:
         self.stop()
 
 
+_STATUS_BADGES: dict[SoloTaskStatus, tuple[str, str]] = {
+    SoloTaskStatus.READY: ("READY", "bold green"),
+    SoloTaskStatus.READY_UNVERIFIED: ("READY (UNVERIFIED)", "bold yellow"),
+    SoloTaskStatus.SIMULATED: ("SIMULATED (NOT MERGEABLE)", "bold magenta"),
+    SoloTaskStatus.NO_CHANGES: ("NO CHANGES", "bold cyan"),
+    SoloTaskStatus.BOUNDARY_BLOCKED: ("BOUNDARY BLOCKED", "bold red"),
+    SoloTaskStatus.TEST_TAMPER_BLOCKED: ("TEST TAMPER BLOCKED", "bold red"),
+    SoloTaskStatus.NEEDS_ATTENTION: ("NEEDS ATTENTION", "bold red"),
+    SoloTaskStatus.RUNNING: ("RUNNING", "bold blue"),
+    SoloTaskStatus.MERGING: ("MERGING", "bold blue"),
+    SoloTaskStatus.MERGED: ("MERGED", "bold green"),
+    SoloTaskStatus.DROPPED: ("DROPPED", "dim"),
+}
+
+_GATE_BADGES: dict[SoloGateStatus, str] = {
+    SoloGateStatus.PASSED: "[green]passed[/green]",
+    SoloGateStatus.FAILED: "[red]failed[/red]",
+    SoloGateStatus.BLOCKED: "[bold red]blocked[/bold red]",
+    SoloGateStatus.SKIPPED: "[yellow]skipped[/yellow]",
+    SoloGateStatus.PENDING: "[dim]pending[/dim]",
+}
+
+
 def _status_badge(status: SoloTaskStatus) -> tuple[str, str]:
-    """Return `(label, rich_style)` for a `SoloTaskStatus`."""
-    mapping: dict[SoloTaskStatus, tuple[str, str]] = {
-        SoloTaskStatus.READY: ("READY", "bold green"),
-        SoloTaskStatus.READY_UNVERIFIED: ("READY (UNVERIFIED)", "bold yellow"),
-        SoloTaskStatus.SIMULATED: ("SIMULATED (NOT MERGEABLE)", "bold magenta"),
-        SoloTaskStatus.NO_CHANGES: ("NO CHANGES", "bold cyan"),
-        SoloTaskStatus.BOUNDARY_BLOCKED: ("BOUNDARY BLOCKED", "bold red"),
-        SoloTaskStatus.TEST_TAMPER_BLOCKED: ("TEST TAMPER BLOCKED", "bold red"),
-        SoloTaskStatus.NEEDS_ATTENTION: ("NEEDS ATTENTION", "bold red"),
-        SoloTaskStatus.RUNNING: ("RUNNING", "bold blue"),
-        SoloTaskStatus.MERGING: ("MERGING", "bold blue"),
-        SoloTaskStatus.MERGED: ("MERGED", "bold green"),
-        SoloTaskStatus.DROPPED: ("DROPPED", "dim"),
-    }
-    return mapping.get(status, (status.value.upper(), "bold"))
+    return _STATUS_BADGES.get(status, (status.value.upper(), "bold"))
 
 
 def _gate_badge(status: SoloGateStatus) -> str:
-    styles: dict[SoloGateStatus, str] = {
-        SoloGateStatus.PASSED: "[green]passed[/green]",
-        SoloGateStatus.FAILED: "[red]failed[/red]",
-        SoloGateStatus.BLOCKED: "[bold red]blocked[/bold red]",
-        SoloGateStatus.SKIPPED: "[yellow]skipped[/yellow]",
-        SoloGateStatus.PENDING: "[dim]pending[/dim]",
-    }
-    return styles.get(status, rich_escape(status.value))
+    return _GATE_BADGES.get(status, rich_escape(status.value))
 
 
 def _next_commands_for_task(record: SoloTaskRecord) -> dict[str, str | None]:
     tid = shlex.quote(record.task_id)
-    diff_cmd: str | None = None
-    diff_stat_cmd: str | None = None
+    has_diff = bool(
+        record.head_sha and record.head_sha != record.base_sha and not record.no_changes
+    )
     merge_cmd: str | None = None
-    drop_cmd: str | None = None
-
-    if record.head_sha and record.head_sha != record.base_sha and not record.no_changes:
-        diff_cmd = f"forgecruise diff {tid}"
-        diff_stat_cmd = f"forgecruise diff {tid} --stat"
-
-    if record.status == SoloTaskStatus.READY:
+    if record.status == SoloTaskStatus.READY or (
+        record.status == SoloTaskStatus.MERGED and record.cleanup_pending
+    ):
         merge_cmd = f"forgecruise merge {tid}"
     elif record.status == SoloTaskStatus.READY_UNVERIFIED:
         merge_cmd = f"forgecruise merge {tid} --accept-unverified"
-    elif record.status == SoloTaskStatus.MERGED and record.cleanup_pending:
-        merge_cmd = f"forgecruise merge {tid}"
-
-    if not record.status.is_terminal:
-        drop_cmd = f"forgecruise drop {tid}"
 
     return {
-        "diff": diff_cmd,
-        "diff_stat": diff_stat_cmd,
+        "diff": f"forgecruise diff {tid}" if has_diff else None,
+        "diff_stat": f"forgecruise diff {tid} --stat" if has_diff else None,
         "merge": merge_cmd,
-        "drop": drop_cmd,
+        "drop": None if record.status.is_terminal else f"forgecruise drop {tid}",
     }
 
 
@@ -829,49 +665,38 @@ def _gate_summary_compact(record: SoloTaskRecord) -> str:
     )
 
 
-def _format_file_list(files: Sequence[str], *, limit: int = 8) -> str:
-    if not files:
-        return "none"
-    if len(files) <= limit:
-        return ", ".join(files)
-    shown = ", ".join(files[:limit])
-    return f"{shown} (+{len(files) - limit} more)"
-
-
 def _render_verification_receipt(record: SoloTaskRecord) -> None:
     """Render a crisp Verification Receipt panel on stdout."""
     label, badge_style = _status_badge(record.status)
-    base_short = record.base_sha[:12]
     head_short = (record.head_sha or record.base_sha)[:12]
-    duration_sec = record.duration_ms / 1000.0
     redacted_verify = redact_text(record.verify_cmd) if record.verify_cmd else "none"
-    redacted_title = redact_text(record.title)
 
     lines: list[str] = [
         f"[bold]Status:[/bold] [{badge_style}]{rich_escape(label)}[/{badge_style}]",
-        f"[bold]Task:[/bold]   {rich_escape(record.task_id)} — {rich_escape(redacted_title)}",
+        (
+            f"[bold]Task:[/bold]   {rich_escape(record.task_id)} — "
+            f"{rich_escape(redact_text(record.title))}"
+        ),
         (
             f"[bold]Pinned:[/bold] {rich_escape(record.base_branch)} "
-            f"({rich_escape(base_short)}..{rich_escape(head_short)}) "
+            f"({rich_escape(record.base_sha[:12])}..{rich_escape(head_short)}) "
             f"on branch `{rich_escape(record.branch_name)}`"
         ),
         (
             f"[bold]Runners:[/bold] coding={rich_escape(record.coding_runner)}, "
             f"review={rich_escape(record.review_runner or 'none')} | "
-            f"duration={duration_sec:.1f}s | "
+            f"duration={record.duration_ms / 1000.0:.1f}s | "
             f"rounds=review:{record.review_rounds}, autofix:{record.autofix_rounds}"
         ),
         "",
         "[bold]Gates:[/bold]",
         f"  PathGuard:           {_gate_badge(record.path_guard_status)}",
         f"  Existing-Test Guard: {_gate_badge(record.existing_test_guard_status)}",
-        (
-            f"  Independent Review:  {_gate_badge(record.review_status)}"
-            + (
-                f" ({len(record.remaining_findings)} remaining finding(s))"
-                if record.remaining_findings
-                else ""
-            )
+        f"  Independent Review:  {_gate_badge(record.review_status)}"
+        + (
+            f" ({len(record.remaining_findings)} remaining finding(s))"
+            if record.remaining_findings
+            else ""
         ),
         (
             f"  Verify:              {_gate_badge(record.verify_status)} "
@@ -879,36 +704,24 @@ def _render_verification_receipt(record: SoloTaskRecord) -> None:
         ),
         "",
         "[bold]Diff & Tests:[/bold]",
-        (
-            f"  Changed files ({len(record.changed_files)}): "
-            f"{rich_escape(_format_file_list(record.changed_files))}"
-        ),
-        (
-            f"  Added test files ({len(record.added_test_files)}): "
-            f"{rich_escape(_format_file_list(record.added_test_files))}"
-        ),
-        (
-            f"  Modified existing test files ({len(record.touched_existing_test_files)}): "
-            f"{rich_escape(_format_file_list(record.touched_existing_test_files))}"
-        ),
+        f"  Changed files ({len(record.changed_files)}): "
+        f"{rich_escape(_format_list(record.changed_files))}",
+        f"  Added test files ({len(record.added_test_files)}): "
+        f"{rich_escape(_format_list(record.added_test_files))}",
+        f"  Modified existing test files ({len(record.touched_existing_test_files)}): "
+        f"{rich_escape(_format_list(record.touched_existing_test_files))}",
     ]
     if record.verification_control_files:
         lines.append(
             f"  Verification control files ({len(record.verification_control_files)}): "
-            f"{rich_escape(_format_file_list(record.verification_control_files))}"
+            f"{rich_escape(_format_list(record.verification_control_files))}"
         )
-
     if record.failure_reason:
         lines.extend(
-            [
-                "",
-                f"[bold red]Reason:[/bold red] {rich_escape(redact_text(record.failure_reason))}",
-            ]
+            ["", f"[bold red]Reason:[/bold red] {rich_escape(redact_text(record.failure_reason))}"]
         )
-
     if record.remaining_findings:
-        lines.append("")
-        lines.append("[bold]Remaining Findings:[/bold]")
+        lines.extend(["", "[bold]Remaining Findings:[/bold]"])
         for finding in record.remaining_findings[:5]:
             fp = finding.file_path or "<repo>"
             loc = f"{fp}:{finding.line}" if finding.line else fp
@@ -920,8 +733,7 @@ def _render_verification_receipt(record: SoloTaskRecord) -> None:
             lines.append(f"  ... +{len(record.remaining_findings) - 5} more finding(s)")
 
     cmds = _next_commands_for_task(record)
-    lines.append("")
-    lines.append("[bold]Next Commands:[/bold]")
+    lines.extend(["", "[bold]Next Commands:[/bold]"])
     if cmds["diff"]:
         lines.append(f"  Inspect diff:  {rich_escape(cmds['diff'])}")
         if cmds["diff_stat"]:
@@ -936,13 +748,11 @@ def _render_verification_receipt(record: SoloTaskRecord) -> None:
     border = (
         "green"
         if record.status == SoloTaskStatus.READY
-        else (
-            "yellow"
-            if record.status in {SoloTaskStatus.READY_UNVERIFIED, SoloTaskStatus.NO_CHANGES}
-            else "magenta"
-            if record.status == SoloTaskStatus.SIMULATED
-            else "red"
-        )
+        else "yellow"
+        if record.status in {SoloTaskStatus.READY_UNVERIFIED, SoloTaskStatus.NO_CHANGES}
+        else "magenta"
+        if record.status == SoloTaskStatus.SIMULATED
+        else "red"
     )
     console.print(
         Panel(
@@ -952,29 +762,6 @@ def _render_verification_receipt(record: SoloTaskRecord) -> None:
             expand=False,
         )
     )
-
-
-def _build_do_json_payload(
-    record: SoloTaskRecord,
-    *,
-    ok: bool,
-    exit_code: int,
-    warnings: Sequence[str],
-) -> dict[str, Any]:
-    record_data = record.model_dump(mode="json")
-    return {
-        "ok": ok,
-        "exit_code": exit_code,
-        **record_data,
-        "gates": {
-            "path_guard": record.path_guard_status.value,
-            "existing_test_guard": record.existing_test_guard_status.value,
-            "review": record.review_status.value,
-            "verify": record.verify_status.value,
-        },
-        "next_commands": _next_commands_for_task(record),
-        "warnings": [redact_text(w) for w in warnings],
-    }
 
 
 def cmd_do(
@@ -1015,8 +802,7 @@ def cmd_do(
     protect: Annotated[
         list[str] | None,
         typer.Option(
-            "--protect",
-            help="Repeatable additional protected relative path/prefix/glob.",
+            "--protect", help="Repeatable additional protected relative path/prefix/glob."
         ),
     ] = None,
     verify: Annotated[
@@ -1038,8 +824,7 @@ def cmd_do(
     agent: Annotated[
         str | None,
         typer.Option(
-            "--agent",
-            help="Coding runner override (`codex`, `antigravity`/`agy`, or `mock`).",
+            "--agent", help="Coding runner override (`codex`, `antigravity`/`agy`, or `mock`)."
         ),
     ] = None,
     reviewer: Annotated[
@@ -1059,24 +844,18 @@ def cmd_do(
     ] = None,
     rounds: Annotated[
         int,
-        typer.Option(
-            "--rounds",
-            min=0,
-            help="Maximum bounded Auto-Fix rounds (default 2).",
-        ),
+        typer.Option("--rounds", min=0, help="Maximum bounded Auto-Fix rounds (default 2)."),
     ] = DEFAULT_SOLO_MAX_AUTOFIX_ROUNDS,
     timeout: Annotated[
         float | None,
         typer.Option(
-            "--timeout",
-            help="Total wall-clock timeout budget in seconds (default 3600).",
+            "--timeout", help="Total wall-clock timeout budget in seconds (default 3600)."
         ),
     ] = None,
     branch: Annotated[
         str | None,
         typer.Option(
-            "--branch",
-            help="Explicit local base branch to pin (useful when HEAD is detached).",
+            "--branch", help="Explicit local base branch to pin (useful when HEAD is detached)."
         ),
     ] = None,
     trust_repo: Annotated[
@@ -1093,39 +872,20 @@ def cmd_do(
     json_mode: SoloJsonOpt = False,
 ) -> None:
     """Run an isolated, verified L0 Solo task on the current Git repo with zero config."""
-    # 1. Strict argument validation (mutual exclusions & path rules)
-    if goal is not None and file is not None:
-        _fail(
+    for cond, msg in (
+        (
+            goal is not None and file is not None,
             "Cannot specify both positional GOAL and `--file`; provide exactly one.",
-            json_mode=json_mode,
-            exit_code=2,
-            error_code="invalid_arguments",
-        )
-        return
-    if goal is None and file is None:
-        _fail(
-            "Provide a task GOAL argument or `--file <path>`.",
-            json_mode=json_mode,
-            exit_code=2,
-            error_code="invalid_arguments",
-        )
-        return
-    if verify is not None and no_verify:
-        _fail(
+        ),
+        (goal is None and file is None, "Provide a task GOAL argument or `--file <path>`."),
+        (
+            verify is not None and no_verify,
             "Cannot combine `--verify` and `--no-verify`; choose one.",
-            json_mode=json_mode,
-            exit_code=2,
-            error_code="invalid_arguments",
-        )
-        return
-    if timeout is not None and timeout <= 0:
-        _fail(
-            "`--timeout` must be greater than 0 seconds.",
-            json_mode=json_mode,
-            exit_code=2,
-            error_code="invalid_arguments",
-        )
-        return
+        ),
+        (timeout is not None and timeout <= 0, "`--timeout` must be greater than 0 seconds."),
+    ):
+        if cond:
+            _fail(msg, json_mode=json_mode, exit_code=2, error_code="invalid_arguments")
 
     try:
         if file is not None:
@@ -1135,7 +895,6 @@ def cmd_do(
             goal_text = goal.strip()
             if not goal_text:
                 raise SoloPreconditionError("GOAL cannot be empty or whitespace.")
-
         coding_override = _normalize_runner_option(agent, flag_name="--agent")
         review_override = _normalize_runner_option(reviewer, flag_name="--reviewer")
         allowed_paths = _validate_path_rules(allow, flag_name="--allow")
@@ -1147,10 +906,8 @@ def cmd_do(
         _fail(str(exc), json_mode=json_mode, exit_code=2, error_code="invalid_arguments")
         return
 
-    # 2. Resolve out-of-repo SoloStore & read-only environment preconditions
-    repo_target = (path or Path(".")).expanduser()
     try:
-        store = SoloStore(repo_target)
+        store = SoloStore((path or Path(".")).expanduser())
     except SoloStoreError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=2, error_code="precondition_error")
         return
@@ -1163,7 +920,6 @@ def cmd_do(
             exit_code=2,
             error_code="precondition_error",
         )
-        return
     if env.repo_root is None or env.base_branch is None or env.base_sha is None:
         _fail(
             f"Failed to resolve Git repository preconditions for {store.repo_root}.",
@@ -1174,32 +930,23 @@ def cmd_do(
         return
 
     try:
-        coding_runner, review_runner = _resolve_solo_runners(
-            agent=coding_override,
-            reviewer=review_override,
+        coding_runner, review_runner_opt = resolve_solo_runners(
+            coding_runner=coding_override,
+            review_runner=review_override,
             env=env,
         )
-        verify_cmd, verify_cmd_source = _resolve_solo_verify(
-            verify=verify,
-            no_verify=no_verify,
+        review_runner = review_runner_opt or coding_runner
+        verify_cmd, verify_cmd_source = resolve_solo_verify(
+            verify_cmd=verify,
+            skip_verify=no_verify,
             env=env,
+            reject_blank_explicit=True,
         )
     except SoloPreconditionError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=2, error_code="precondition_error")
         return
 
-    effective_protected_paths: list[str] = []
-    for item in [
-        *SOLO_DEFAULT_PROTECTED_PATHS,
-        *(env.explicit_protected_paths or ()),
-        *extra_protected,
-    ]:
-        with suppress(ValueError):
-            norm = validate_relative_repo_path(item)
-            if norm not in effective_protected_paths:
-                effective_protected_paths.append(norm)
-
-    # 3. Upfront 3-line transparent startup summary on stderr
+    effective_protected = merge_solo_protected_paths(env, extra_protected, ignore_invalid=True)
     _emit_startup_summary(
         repo_root=env.repo_root,
         base_branch=env.base_branch,
@@ -1210,16 +957,13 @@ def cmd_do(
         verify_cmd=verify_cmd,
         verify_cmd_source=verify_cmd_source,
         allowed_paths=allowed_paths,
-        protected_paths=effective_protected_paths,
+        protected_paths=effective_protected,
         authorized_protected_paths=authorized_protected,
         json_mode=json_mode,
     )
 
-    # 4. Explicit Trust Gate (fail closed on non-TTY/CI without explicit consent)
     verify_fp = compute_verify_config_fingerprint(
-        env.repo_root,
-        verify_cmd_source=verify_cmd_source,
-        verify_cmd=verify_cmd,
+        env.repo_root, verify_cmd_source=verify_cmd_source, verify_cmd=verify_cmd
     )
     try:
         effective_trust, explicit_consent = _enforce_cli_trust_gate(
@@ -1242,14 +986,8 @@ def cmd_do(
         _fail(str(exc), json_mode=json_mode, exit_code=1, error_code="store_error")
         return
 
-    # 5. Execute frozen-commit quality loop with SIGINT/SIGTERM wiring and independent heartbeat
     total_timeout = float(timeout) if timeout is not None else DEFAULT_SOLO_TOTAL_TIMEOUT_SEC
-    coding_timeout = min(float(DEFAULT_CODING_TIMEOUT_SEC), total_timeout)
-    review_timeout = min(float(DEFAULT_REVIEW_TIMEOUT_SEC), total_timeout)
-    verify_timeout = min(DEFAULT_SOLO_VERIFY_TIMEOUT_SEC, total_timeout)
     cleaned_model = model.strip() if model and model.strip() else None
-    review_model = cleaned_model if cleaned_model and review_runner == coding_runner else None
-
     options = SoloRunOptions(
         goal=goal_text,
         branch=env.base_branch,
@@ -1257,7 +995,7 @@ def cmd_do(
         review_runner=review_runner,
         coding_model=cleaned_model,
         coding_effort=effort,
-        review_model=review_model,
+        review_model=cleaned_model if cleaned_model and review_runner == coding_runner else None,
         review_effort=effort,
         verify_cmd=verify_cmd,
         verify_cmd_source=verify_cmd_source,
@@ -1268,9 +1006,9 @@ def cmd_do(
         explicit_runner_consent=explicit_consent,
         trust_record=effective_trust,
         max_autofix_rounds=rounds,
-        coding_timeout_sec=coding_timeout,
-        review_timeout_sec=review_timeout,
-        verify_timeout_sec=verify_timeout,
+        coding_timeout_sec=min(float(DEFAULT_CODING_TIMEOUT_SEC), total_timeout),
+        review_timeout_sec=min(float(DEFAULT_REVIEW_TIMEOUT_SEC), total_timeout),
+        verify_timeout_sec=min(DEFAULT_SOLO_VERIFY_TIMEOUT_SEC, total_timeout),
         total_timeout_sec=total_timeout,
         heartbeat_interval_sec=None,
     )
@@ -1283,7 +1021,6 @@ def cmd_do(
         json_mode=json_mode,
         tick_interval_sec=DEFAULT_HEARTBEAT_TICK_SEC,
     )
-
     try:
         runner = SoloTaskRunner(
             store,
@@ -1321,15 +1058,21 @@ def cmd_do(
 
     ok = record.status in _SUCCESS_SOLO_STATUSES
     exit_code = 0 if ok else 1
-
     if json_mode:
         _emit_json(
-            _build_do_json_payload(
-                record,
-                ok=ok,
-                exit_code=exit_code,
-                warnings=env.warnings,
-            )
+            {
+                "ok": ok,
+                "exit_code": exit_code,
+                **record.model_dump(mode="json"),
+                "gates": {
+                    "path_guard": record.path_guard_status.value,
+                    "existing_test_guard": record.existing_test_guard_status.value,
+                    "review": record.review_status.value,
+                    "verify": record.verify_status.value,
+                },
+                "next_commands": _next_commands_for_task(record),
+                "warnings": [redact_text(w) for w in env.warnings],
+            }
         )
     else:
         _render_verification_receipt(record)
@@ -1351,9 +1094,8 @@ def cmd_tasks(
     json_mode: SoloJsonOpt = False,
 ) -> None:
     """Reconcile and list L0 Solo tasks for the current repository."""
-    repo_target = (path or Path(".")).expanduser()
     try:
-        store = SoloStore(repo_target)
+        store = SoloStore((path or Path(".")).expanduser())
         sandbox = GitWorktreeSandbox(
             store.repo_root,
             protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
@@ -1367,17 +1109,16 @@ def cmd_tasks(
         return
 
     if json_mode:
-        items: list[dict[str, Any]] = []
-        for rec in records:
-            items.append(
-                {
-                    **rec.model_dump(mode="json"),
-                    "changed_files_count": len(rec.changed_files),
-                    "gate_summary": _gate_summary_compact(rec),
-                    "next_command": _primary_next_command(rec),
-                    "next_commands": _next_commands_for_task(rec),
-                }
-            )
+        items = [
+            {
+                **rec.model_dump(mode="json"),
+                "changed_files_count": len(rec.changed_files),
+                "gate_summary": _gate_summary_compact(rec),
+                "next_command": _primary_next_command(rec),
+                "next_commands": _next_commands_for_task(rec),
+            }
+            for rec in records
+        ]
         _emit_json(
             {
                 "ok": True,
@@ -1413,7 +1154,6 @@ def cmd_tasks(
     table.add_column("Files", justify="right", no_wrap=True)
     table.add_column("Gates")
     table.add_column("Next Command")
-
     for rec in records:
         label, style = _status_badge(rec.status)
         table.add_row(
@@ -1428,10 +1168,7 @@ def cmd_tasks(
 
 
 def cmd_diff(
-    task_id: Annotated[
-        str,
-        typer.Argument(help="Solo task ID to inspect (e.g. SOLO-001)."),
-    ],
+    task_id: Annotated[str, typer.Argument(help="Solo task ID to inspect (e.g. SOLO-001).")],
     stat_only: Annotated[
         bool,
         typer.Option("--stat", help="Emit `--stat` diff summary instead of full patch."),
@@ -1439,15 +1176,13 @@ def cmd_diff(
     path: SoloRepoPathOpt = None,
 ) -> None:
     """Emit deterministic pinned patch (`base_sha..head_sha`) for a Solo task."""
-    repo_target = (path or Path(".")).expanduser()
     try:
-        store = SoloStore(repo_target)
-        lander = SoloLander(store)
-        patch = lander.diff(task_id, stat=stat_only)
+        patch = SoloLander(SoloStore((path or Path(".")).expanduser())).diff(
+            task_id, stat=stat_only
+        )
     except (SoloLandingError, SoloStoreError, WorkspaceError, ValueError, OSError) as exc:
         _fail(str(exc), json_mode=False, exit_code=1)
         return
-
     if patch:
         sys.stdout.write(patch)
         sys.stdout.flush()
@@ -1471,11 +1206,10 @@ def cmd_merge(
     json_mode: SoloJsonOpt = False,
 ) -> None:
     """Fail-closed zero-drift `ff-only` merge of a verified Solo task onto its base branch."""
-    repo_target = (path or Path(".")).expanduser()
     try:
-        store = SoloStore(repo_target)
-        lander = SoloLander(store)
-        record = lander.merge(task_id, accept_unverified=accept_unverified)
+        record = SoloLander(SoloStore((path or Path(".")).expanduser())).merge(
+            task_id, accept_unverified=accept_unverified
+        )
     except (
         SoloLandingError,
         SoloError,
@@ -1491,12 +1225,7 @@ def cmd_merge(
     cleaned_up = not record.cleanup_pending
     if json_mode:
         _emit_json(
-            {
-                "ok": True,
-                "exit_code": 0,
-                **record.model_dump(mode="json"),
-                "cleaned_up": cleaned_up,
-            }
+            {"ok": True, "exit_code": 0, **record.model_dump(mode="json"), "cleaned_up": cleaned_up}
         )
         return
 
@@ -1521,19 +1250,15 @@ def cmd_drop(
     force: Annotated[
         bool,
         typer.Option(
-            "--force",
-            help="Discard worktree even if it contains uncommitted manual edits.",
+            "--force", help="Discard worktree even if it contains uncommitted manual edits."
         ),
     ] = False,
     path: SoloRepoPathOpt = None,
     json_mode: SoloJsonOpt = False,
 ) -> None:
     """Safely discard a non-active Solo task worktree, temporary branch, and cache."""
-    repo_target = (path or Path(".")).expanduser()
     try:
-        store = SoloStore(repo_target)
-        lander = SoloLander(store)
-        record = lander.drop(task_id, force=force)
+        record = SoloLander(SoloStore((path or Path(".")).expanduser())).drop(task_id, force=force)
     except (
         SoloLandingError,
         SoloError,
@@ -1551,14 +1276,7 @@ def cmd_drop(
         return
 
     if json_mode:
-        _emit_json(
-            {
-                "ok": True,
-                "exit_code": 0,
-                "dropped": True,
-                **record.model_dump(mode="json"),
-            }
-        )
+        _emit_json({"ok": True, "exit_code": 0, "dropped": True, **record.model_dump(mode="json")})
         return
 
     console.print(

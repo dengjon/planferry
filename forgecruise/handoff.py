@@ -29,9 +29,9 @@ from forgecruise.models import (
     SpecStatus,
     compute_spec_sha,
 )
-from forgecruise.projections import redact_handoff_envelope
+from forgecruise.projections import parse_iso_utc, redact_handoff_envelope
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
-from forgecruise.workspace import build_sanitized_env
+from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
 
 logger = logging.getLogger(__name__)
 
@@ -167,20 +167,42 @@ def handoff_lock_path(control_root: Path) -> Path:
     return state_dir_path(control_root) / "handoff.lock"
 
 
-def parse_iso_utc(raw: str | None) -> datetime | None:
-    """Parse an ISO-8601 UTC timestamp string into a timezone-aware UTC `datetime`."""
-    if not raw or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+def _run_handoff_git_text(
+    git_bin: str,
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout_sec: int,
+    label: str,
+    check: bool = True,
+    extra_env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    quote_path_false: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a bounded non-interactive Git subprocess with hook isolation and clean erroring."""
+    cmd = [
+        git_bin,
+        *_SAFE_GIT,
+        *(["-c", "core.quotePath=false"] if quote_path_false else []),
+        *args,
+    ]
+    effective_timeout = max(1, int(timeout_sec))
+    res = run_subprocess_bounded(
+        cmd,
+        cwd=cwd,
+        env=_git_subprocess_env(extra_env),
+        timeout_sec=float(effective_timeout),
+        stdin_text=input_text,
+        filesystem_io=quote_path_false,
+        preserve_newlines=True,
+        supervise=False,
+    )
+    if res.timed_out:
+        raise HandoffError(f"{label} timed out after {effective_timeout}s ({' '.join(args[:3])})")
+    if check and res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        raise HandoffError(f"{label} failed ({' '.join(args[:3])}): {detail}")
+    return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
 
 
 def _git_subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -325,43 +347,25 @@ def _can_publish_over(
     concurrent_change: bool = False,
 ) -> bool:
     """Strict ownership-enforcing publish predicate without unsafe same-host overwrite."""
+    expected_pairs: tuple[tuple[Any, Any], ...] = (
+        (expected_owner, existing.owner if existing else None),
+        (expected_spec_sha, existing.spec_sha if existing else None),
+        (expected_stage, existing.stage if existing else None),
+        (expected_state, existing.state if existing else None),
+        (expected_gate, existing.gate if existing else None),
+        (expected_head_sha, existing.head_sha if existing else None),
+        (expected_executor_host, existing.executor_host if existing else None),
+    )
     if existing is None:
-        if concurrent_change:
-            return False
-        return not (
-            expected_owner is not None
-            or expected_spec_sha is not None
-            or expected_stage is not None
-            or expected_state is not None
-            or expected_gate is not None
-            or expected_head_sha is not None
-            or expected_executor_host is not None
-        )
+        return not concurrent_change and all(exp is None for exp, _ in expected_pairs)
     if existing.state == HandoffState.MERGED and incoming.state != HandoffState.MERGED:
         return False
-    if expected_owner is not None and existing.owner != expected_owner:
-        return False
-    if expected_spec_sha is not None and existing.spec_sha != expected_spec_sha:
-        return False
-    if expected_stage is not None and existing.stage != expected_stage:
-        return False
-    if expected_state is not None and existing.state != expected_state:
-        return False
-    if expected_gate is not None and existing.gate != expected_gate:
-        return False
-    if expected_head_sha is not None and existing.head_sha != expected_head_sha:
-        return False
-    if expected_executor_host is not None and existing.executor_host != expected_executor_host:
+    if not all(exp is None or actual == exp for exp, actual in expected_pairs):
         return False
 
     if _is_converge_takeover(existing, incoming):
         return True
-
-    if existing.executor_host != incoming.executor_host:
-        return False
-
-    # Same executor_host: enforce strict ownership & forward-progress invariants (no blind clobber)
-    if concurrent_change:
+    if existing.executor_host != incoming.executor_host or concurrent_change:
         return False
     if existing.owner != incoming.owner:
         return False
@@ -527,27 +531,16 @@ class GitStateChannel:
         input_text: str | None = None,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, *_SAFE_GIT, *args]
-        effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=cwd or self.control_root,
-                env=_git_subprocess_env(extra_env),
-                input=input_text,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise HandoffError(
-                f"Git handoff command timed out after {effective_timeout}s ({' '.join(args[:3])})"
-            ) from exc
-        if check and proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            raise HandoffError(f"Git handoff command failed ({' '.join(args[:3])}): {detail}")
-        return proc
+        return _run_handoff_git_text(
+            self.git_bin,
+            args,
+            cwd=cwd or self.control_root,
+            timeout_sec=self.timeout_sec if timeout_sec is None else timeout_sec,
+            label="Git handoff command",
+            check=check,
+            extra_env=extra_env,
+            input_text=input_text,
+        )
 
     def _run_git_bytes(
         self,
@@ -699,25 +692,19 @@ class GitStateChannel:
 
     def _pull_locked(self) -> bool:
         self._ensure_worktree_locked(fetch=False)
-        if not self._has_remote():
-            return False
-        if not self._fetch_remote_branch():
+        if not self._has_remote() or not self._fetch_remote_branch():
             return False
 
         remote_ref = self._remote_ref()
         self._run_git(["rebase", "--abort"], cwd=self.worktree_path, check=False)
-        local_sha = self._run_git(
-            ["rev-parse", "HEAD"], cwd=self.worktree_path, check=True
-        ).stdout.strip()
+        local_sha = self._head_sha()
         remote_sha = self._run_git(
             ["rev-parse", remote_ref], cwd=self.worktree_path, check=True
         ).stdout.strip()
         if local_sha == remote_sha:
-            # Ensure no leftover dirty/untracked state from an aborted local crash remains
-            dirty = self._run_git(
+            if self._run_git(
                 ["status", "--porcelain"], cwd=self.worktree_path, check=False
-            ).stdout.strip()
-            if dirty:
+            ).stdout.strip():
                 self._reset_worktree_to_remote()
             return True
 
@@ -726,19 +713,14 @@ class GitStateChannel:
             cwd=self.worktree_path,
             check=False,
         )
-        if is_anc.returncode == 0:
-            self._reset_worktree_to_remote()
-            return True
-
-        # Local handoff-worktree diverged (e.g. unpushed crashed commit): auto-reset to remote
-        # authoritative tip so handoff-worktree never wedges permanently.
-        logger.warning(
-            "Resetting diverged unpushed local %s worktree (%s) to authoritative %s (%s).",
-            self.handoff_branch,
-            local_sha[:8],
-            remote_ref,
-            remote_sha[:8],
-        )
+        if is_anc.returncode != 0:
+            logger.warning(
+                "Resetting diverged unpushed local %s worktree (%s) to authoritative %s (%s).",
+                self.handoff_branch,
+                local_sha[:8],
+                remote_ref,
+                remote_sha[:8],
+            )
         self._reset_worktree_to_remote()
         return True
 
@@ -927,25 +909,29 @@ class GitStateChannel:
             if not self._is_valid_worktree():
                 return self.read_envelopes_snapshot(project_id=validated_project)
 
-            candidate_files: list[Path] = []
-            if self.single_repo:
-                specs_dir = self.worktree_path / "specs"
-                if specs_dir.is_dir():
-                    candidate_files.extend(sorted(specs_dir.glob("*.json")))
-            elif validated_project is not None:
-                proj_specs = self.worktree_path / "projects" / validated_project / "specs"
-                if proj_specs.is_dir():
-                    candidate_files.extend(sorted(proj_specs.glob("*.json")))
-            else:
-                root_specs = self.worktree_path / "specs"
-                if root_specs.is_dir():
-                    candidate_files.extend(sorted(root_specs.glob("*.json")))
-                projects_dir = self.worktree_path / "projects"
-                if projects_dir.is_dir():
-                    for proj_dir in sorted(projects_dir.iterdir(), key=lambda p: p.name):
-                        proj_specs = proj_dir / "specs"
-                        if proj_specs.is_dir():
-                            candidate_files.extend(sorted(proj_specs.glob("*.json")))
+            spec_dirs = (
+                [self.worktree_path / "specs"]
+                if self.single_repo
+                else (
+                    [self.worktree_path / "projects" / validated_project / "specs"]
+                    if validated_project is not None
+                    else [
+                        self.worktree_path / "specs",
+                        *(
+                            proj_dir / "specs"
+                            for proj_dir in (
+                                sorted(
+                                    (self.worktree_path / "projects").iterdir(),
+                                    key=lambda p: p.name,
+                                )
+                                if (self.worktree_path / "projects").is_dir()
+                                else ()
+                            )
+                        ),
+                    ]
+                )
+            )
+            candidate_files = [f for d in spec_dirs if d.is_dir() for f in sorted(d.glob("*.json"))]
 
             envelopes: list[HandoffEnvelope] = []
             for file_path in candidate_files:
@@ -961,6 +947,28 @@ class GitStateChannel:
             envelopes.sort(key=lambda item: (item.project_id, item.spec_id))
             return envelopes
 
+    def _read_snapshot_envelope_with_oid(
+        self, rel_path: Path
+    ) -> tuple[HandoffEnvelope | None, str | None]:
+        pinned_oid = self._resolve_snapshot_oid()
+        if pinned_oid is None:
+            return None, None
+        oid_proc = self._run_git(
+            ["rev-parse", "--verify", f"{pinned_oid}:{rel_path.as_posix()}"], check=False
+        )
+        if oid_proc.returncode != 0:
+            return None, None
+        blob_oid = oid_proc.stdout.strip()
+        blob_proc = self._run_git(["cat-file", "-p", blob_oid], check=False)
+        if blob_proc.returncode != 0:
+            return None, None
+        return (
+            _parse_envelope_json(
+                blob_proc.stdout, source=f"{pinned_oid[:8]}:{rel_path.as_posix()}"
+            ),
+            blob_oid,
+        )
+
     def get_envelope_with_oid(
         self,
         project_id: str | None,
@@ -971,57 +979,15 @@ class GitStateChannel:
         """Read `(envelope, blob_oid)` for `(project_id, spec_id)`; raises on corrupt JSON."""
         rel_path = self.envelope_rel_path(project_id, spec_id)
         if not pull_first and not self._is_valid_worktree():
-            pinned_oid = self._resolve_snapshot_oid()
-            if pinned_oid is None:
-                return None, None
-            oid_proc = self._run_git(
-                ["rev-parse", "--verify", f"{pinned_oid}:{rel_path.as_posix()}"],
-                check=False,
-            )
-            if oid_proc.returncode != 0:
-                return None, None
-            blob_oid = oid_proc.stdout.strip()
-            blob_proc = self._run_git(["cat-file", "-p", blob_oid], check=False)
-            if blob_proc.returncode != 0:
-                return None, None
-            return (
-                _parse_envelope_json(
-                    blob_proc.stdout,
-                    source=f"{pinned_oid[:8]}:{rel_path.as_posix()}",
-                ),
-                blob_oid,
-            )
+            return self._read_snapshot_envelope_with_oid(rel_path)
 
         with self._flock.acquire():
             if pull_first:
                 self._pull_locked()
             if self._is_valid_worktree():
                 env = self._read_worktree_envelope(rel_path)
-                wt_blob_oid: str | None = (
-                    self._read_blob_oid_locked(rel_path) if env is not None else None
-                )
-                return env, wt_blob_oid
-
-            pinned_oid = self._resolve_snapshot_oid()
-            if pinned_oid is None:
-                return None, None
-            oid_proc = self._run_git(
-                ["rev-parse", "--verify", f"{pinned_oid}:{rel_path.as_posix()}"],
-                check=False,
-            )
-            if oid_proc.returncode != 0:
-                return None, None
-            blob_oid = oid_proc.stdout.strip()
-            blob_proc = self._run_git(["cat-file", "-p", blob_oid], check=False)
-            if blob_proc.returncode != 0:
-                return None, None
-            return (
-                _parse_envelope_json(
-                    blob_proc.stdout,
-                    source=f"{pinned_oid[:8]}:{rel_path.as_posix()}",
-                ),
-                blob_oid,
-            )
+                return env, (self._read_blob_oid_locked(rel_path) if env is not None else None)
+            return self._read_snapshot_envelope_with_oid(rel_path)
 
     def get_envelope(
         self,
@@ -1114,19 +1080,12 @@ class GitStateChannel:
 
     def _reset_worktree_to_remote(self, *, fallback_sha: str | None = None) -> None:
         self._run_git(["rebase", "--abort"], cwd=self.worktree_path, check=False)
-        if self._ref_exists(self._remote_ref()):
-            self._run_git(
-                ["reset", "--hard", self._remote_ref()],
-                cwd=self.worktree_path,
-                check=True,
-            )
-            self._run_git(["clean", "-fd"], cwd=self.worktree_path, check=False)
-        elif fallback_sha is not None and self._ref_exists(fallback_sha):
-            self._run_git(
-                ["reset", "--hard", fallback_sha],
-                cwd=self.worktree_path,
-                check=True,
-            )
+        target = next(
+            (ref for ref in (self._remote_ref(), fallback_sha) if ref and self._ref_exists(ref)),
+            None,
+        )
+        if target is not None:
+            self._run_git(["reset", "--hard", target], cwd=self.worktree_path, check=True)
             self._run_git(["clean", "-fd"], cwd=self.worktree_path, check=False)
 
     def _head_sha(self) -> str:
@@ -1145,12 +1104,7 @@ class GitStateChannel:
             tuple[Literal["noop", "write", "delete"], Any, str, str | None],
         ],
     ) -> Any:
-        """Single OS-locked CAS primitive backing claim, publish, and clear with remote re-fetch.
-
-        Never runs blind `git rebase` over conflicting JSON edits; on every push conflict,
-        re-fetches `origin/<handoff_branch>`, resets `handoff-worktree` to the fresh remote tip,
-        and re-evaluates `evaluate` cleanly from authoritative remote state.
-        """
+        """Single OS-locked CAS primitive backing claim, publish, and clear with remote re-fetch."""
         with self._flock.acquire():
             self._ensure_worktree_locked(fetch=False)
             has_remote = self._has_remote()
@@ -1158,53 +1112,52 @@ class GitStateChannel:
                 self._pull_locked()
 
             base_sha = self._head_sha()
-            initial_existing = self._read_worktree_envelope(rel_path)
-            initial_blob_oid = (
-                self._read_blob_oid_locked(rel_path) if initial_existing is not None else None
-            )
-            initial_exec_id = (
-                self._read_execution_id_locked(rel_path) if initial_existing is not None else None
-            )
-
-            action, result_val, commit_msg, exec_id = evaluate(
-                initial_existing,
-                initial_blob_oid,
-                initial_exec_id,
-                initial_blob_oid,
-                False,
-            )
-            if action == "noop":
-                return result_val
-
+            initial_blob_oid: str | None = None
             completed = False
+            last_error = ""
             try:
-                if action == "write":
-                    assert isinstance(result_val, HandoffEnvelope)
-                    committed = self._write_and_commit_envelope(
-                        rel_path, result_val, commit_msg, execution_id=exec_id
-                    )
-                else:
-                    committed = self._commit_rel_path(
-                        rel_path, commit_msg, removed=True, execution_id=exec_id
-                    )
-
-                if not committed:
-                    completed = True
-                    return result_val if action == "write" else False
-
-                if not has_remote:
-                    completed = True
-                    return result_val
-
-                last_error = ""
                 for attempt in range(self.max_retries + 1):
+                    is_retry = attempt > 0
+                    cur_existing = self._read_worktree_envelope(rel_path)
+                    cur_blob_oid = (
+                        self._read_blob_oid_locked(rel_path) if cur_existing is not None else None
+                    )
+                    cur_exec_id = (
+                        self._read_execution_id_locked(rel_path)
+                        if cur_existing is not None
+                        else None
+                    )
+                    if not is_retry:
+                        initial_blob_oid = cur_blob_oid
+
+                    action, result_val, commit_msg, exec_id = evaluate(
+                        cur_existing, cur_blob_oid, cur_exec_id, initial_blob_oid, is_retry
+                    )
+                    if action == "noop":
+                        completed = True
+                        return result_val
+
+                    if action == "write":
+                        assert isinstance(result_val, HandoffEnvelope)
+                        committed = self._write_and_commit_envelope(
+                            rel_path, result_val, commit_msg, execution_id=exec_id
+                        )
+                    else:
+                        committed = self._commit_rel_path(
+                            rel_path, commit_msg, removed=True, execution_id=exec_id
+                        )
+
+                    if not is_retry and not committed:
+                        completed = True
+                        return result_val if action == "write" else False
+                    if not has_remote:
+                        completed = True
+                        return result_val
+
                     push_proc = self._push_once()
                     if push_proc.returncode == 0:
-                        # Keep remote-tracking ref in sync with the pushed HEAD
-                        pushed_sha = self._head_sha()
                         self._run_git(
-                            ["update-ref", self._remote_ref(), pushed_sha],
-                            check=False,
+                            ["update-ref", self._remote_ref(), self._head_sha()], check=False
                         )
                         completed = True
                         return result_val
@@ -1216,44 +1169,13 @@ class GitStateChannel:
                     )
                     if attempt >= self.max_retries:
                         break
-
                     if not self._fetch_remote_branch():
                         raise HandoffError(
                             f"Failed to push {op_label} for {spec_id} to "
                             f"{self.remote_name}/{self.handoff_branch}: {last_error}"
                         )
-
                     self._reset_worktree_to_remote()
                     base_sha = self._head_sha()
-                    cur_existing = self._read_worktree_envelope(rel_path)
-                    cur_blob_oid = (
-                        self._read_blob_oid_locked(rel_path) if cur_existing is not None else None
-                    )
-                    cur_exec_id = (
-                        self._read_execution_id_locked(rel_path)
-                        if cur_existing is not None
-                        else None
-                    )
-
-                    action, result_val, commit_msg, exec_id = evaluate(
-                        cur_existing,
-                        cur_blob_oid,
-                        cur_exec_id,
-                        initial_blob_oid,
-                        True,
-                    )
-                    if action == "noop":
-                        completed = True
-                        return result_val
-                    if action == "write":
-                        assert isinstance(result_val, HandoffEnvelope)
-                        self._write_and_commit_envelope(
-                            rel_path, result_val, commit_msg, execution_id=exec_id
-                        )
-                    else:
-                        self._commit_rel_path(
-                            rel_path, commit_msg, removed=True, execution_id=exec_id
-                        )
 
                 raise HandoffError(
                     f"Exhausted {self.max_retries} retries pushing {op_label} for "
@@ -1466,40 +1388,37 @@ class GitStateChannel:
                     existing_envelope=existing,
                 )
 
-            if expected_host is not None and existing.executor_host != expected_host:
-                raise ClaimConflictError(
+            for expected_val, actual_val, msg in (
+                (
+                    expected_host,
+                    existing.executor_host,
                     f"Clear ownership conflict for {clean_spec}: "
                     f"expected host {expected_host!r}, found {existing.executor_host!r}",
-                    spec_id=clean_spec,
-                    existing_envelope=existing,
-                )
-            if expected_owner is not None and existing.owner != expected_owner:
-                raise ClaimConflictError(
+                ),
+                (
+                    expected_owner,
+                    existing.owner,
                     f"Clear ownership conflict for {clean_spec}: "
                     f"expected owner {expected_owner!r}, found {existing.owner!r}",
-                    spec_id=clean_spec,
-                    existing_envelope=existing,
-                )
-            if expected_spec_sha is not None and existing.spec_sha != expected_spec_sha:
-                raise ClaimConflictError(
-                    f"Clear spec_sha mismatch for {clean_spec}",
-                    spec_id=clean_spec,
-                    existing_envelope=existing,
-                )
-            if expected_stage is not None and existing.stage != expected_stage:
-                raise ClaimConflictError(
+                ),
+                (expected_spec_sha, existing.spec_sha, f"Clear spec_sha mismatch for {clean_spec}"),
+                (
+                    expected_stage,
+                    existing.stage,
                     f"Clear stage mismatch for {clean_spec}: "
-                    f"expected {expected_stage.value!r}, found {existing.stage.value!r}",
-                    spec_id=clean_spec,
-                    existing_envelope=existing,
-                )
-            if expected_state is not None and existing.state != expected_state:
-                raise ClaimConflictError(
+                    f"expected {expected_stage.value if expected_stage else None!r}, "
+                    f"found {existing.stage.value!r}",
+                ),
+                (
+                    expected_state,
+                    existing.state,
                     f"Clear state mismatch for {clean_spec}: "
-                    f"expected {expected_state.value!r}, found {existing.state.value!r}",
-                    spec_id=clean_spec,
-                    existing_envelope=existing,
-                )
+                    f"expected {expected_state.value if expected_state else None!r}, "
+                    f"found {existing.state.value!r}",
+                ),
+            ):
+                if expected_val is not None and actual_val != expected_val:
+                    raise ClaimConflictError(msg, spec_id=clean_spec, existing_envelope=existing)
             if (
                 clean_exec_id is not None
                 and existing_exec_id is not None
@@ -1559,29 +1478,15 @@ class ControlPlaneSyncer:
         check: bool = True,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, *_SAFE_GIT, "-c", "core.quotePath=false", *args]
-        effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
-        try:
-            raw = subprocess.run(
-                cmd,
-                cwd=cwd or self.control_root,
-                env=_git_subprocess_env(),
-                capture_output=True,
-                timeout=effective_timeout,
-                check=False,
-            )
-            proc = subprocess.CompletedProcess(
-                cmd, raw.returncode, os.fsdecode(raw.stdout), os.fsdecode(raw.stderr)
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise HandoffError(
-                f"Control-plane Git command timed out after {effective_timeout}s "
-                f"({' '.join(args[:3])})"
-            ) from exc
-        if check and proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            raise HandoffError(f"Control-plane Git command failed ({' '.join(args[:3])}): {detail}")
-        return proc
+        return _run_handoff_git_text(
+            self.git_bin,
+            args,
+            cwd=cwd or self.control_root,
+            timeout_sec=self.timeout_sec if timeout_sec is None else timeout_sec,
+            label="Control-plane Git command",
+            check=check,
+            quote_path_false=True,
+        )
 
     def has_remote(self) -> bool:
         """Return True if `self.remote_name` is configured on `self.control_root`."""
@@ -1916,41 +1821,21 @@ class ControlPlaneSyncer:
                         reason=f"No active/archive paths found for {clean_id}.",
                     )
 
-                self._run_git(["add", "-A", "--", *pathspecs], cwd=ephemeral_wt, check=True)
-                if self._tracked_active_dirs(ephemeral_wt, f"{rel_specs}/active/", clean_id):
-                    raise HandoffError(f"Active Spec {clean_id} remains staged after archival")
-                staged_proc = self._run_git(
-                    ["diff", "--cached", "--no-renames", "--name-only", "-z", "--", *pathspecs],
+                staged_paths, commit_sha = self._stage_and_commit_archive_paths(
+                    pathspecs,
                     cwd=ephemeral_wt,
-                    check=True,
+                    commit_message=commit_message,
+                    active_prefix=f"{rel_specs}/active/",
+                    clean_id=clean_id,
                 )
-                staged_paths = sorted(filter(None, staged_proc.stdout.split("\x00")))
                 if not staged_paths:
                     return ArchivePushResult(
                         spec_id=clean_id,
                         committed=False,
                         pushed=True,
-                        commit_sha=self._head_sha(cwd=ephemeral_wt),
+                        commit_sha=commit_sha,
                         reason=f"No archive relocation changes to commit for {clean_id}.",
                     )
-
-                self._run_git(
-                    [
-                        "-c",
-                        f"user.name={self.author_name}",
-                        "-c",
-                        f"user.email={self.author_email}",
-                        "commit",
-                        "--only",
-                        "-m",
-                        commit_message,
-                        "--",
-                        *pathspecs,
-                    ],
-                    cwd=ephemeral_wt,
-                    check=True,
-                )
-                commit_sha = self._head_sha(cwd=ephemeral_wt)
 
                 push_proc = self._run_git(
                     ["push", self.remote_name, f"HEAD:refs/heads/{target_branch}"],
@@ -1990,6 +1875,106 @@ class ControlPlaneSyncer:
                     shutil.rmtree(ephemeral_wt, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
 
+    def _stage_and_commit_archive_paths(
+        self,
+        pathspecs: list[str],
+        *,
+        cwd: Path,
+        commit_message: str,
+        active_prefix: str | None = None,
+        clean_id: str = "",
+    ) -> tuple[list[str], str | None]:
+        """Stage `pathspecs`, verify no active spec remains when checked, and commit `--only`."""
+        self._run_git(["add", "-A", "--", *pathspecs], cwd=cwd, check=True)
+        if active_prefix and self._tracked_active_dirs(cwd, active_prefix, clean_id):
+            raise HandoffError(f"Active Spec {clean_id} remains staged after archival")
+        staged_proc = self._run_git(
+            ["diff", "--cached", "--no-renames", "--name-only", "-z", "--", *pathspecs],
+            cwd=cwd,
+            check=True,
+        )
+        staged_paths = sorted(filter(None, staged_proc.stdout.split("\x00")))
+        if not staged_paths:
+            return [], self._head_sha(cwd=cwd)
+        self._run_git(
+            [
+                "-c",
+                f"user.name={self.author_name}",
+                "-c",
+                f"user.email={self.author_email}",
+                "commit",
+                "--only",
+                "-m",
+                commit_message,
+                "--",
+                *pathspecs,
+            ],
+            cwd=cwd,
+            check=True,
+        )
+        return staged_paths, self._head_sha(cwd=cwd)
+
+    def _archive_remote_and_sync_locked(
+        self,
+        clean_id: str,
+        *,
+        effective_specs_root: Path,
+        target_branch: str,
+        expected_spec_sha: str | None,
+        commit_message: str,
+    ) -> ArchivePushResult:
+        try:
+            rel_specs = effective_specs_root.relative_to(self.control_root).as_posix()
+        except ValueError as exc:
+            raise HandoffError(
+                f"specs_root {effective_specs_root} is outside control_root {self.control_root}"
+            ) from exc
+        result = self._archive_in_ephemeral_worktree_locked(
+            clean_id,
+            rel_specs=rel_specs,
+            target_branch=target_branch,
+            expected_spec_sha=expected_spec_sha,
+            commit_message=commit_message,
+        )
+        if result.pushed:
+            with contextlib.suppress(HandoffError):
+                self._sync_specs_branch_locked(branch=target_branch)
+        return result
+
+    def _commit_local_archive_locked(
+        self,
+        clean_id: str,
+        *,
+        effective_specs_root: Path,
+        commit_message: str,
+    ) -> ArchivePushResult:
+        pathspecs = self._collect_archive_pathspecs(clean_id, effective_specs_root)
+        if not pathspecs:
+            return ArchivePushResult(
+                spec_id=clean_id,
+                committed=False,
+                pushed=False,
+                reason=f"No active/archive paths found for {clean_id}.",
+            )
+        staged_paths, commit_sha = self._stage_and_commit_archive_paths(
+            pathspecs, cwd=self.control_root, commit_message=commit_message
+        )
+        if not staged_paths:
+            return ArchivePushResult(
+                spec_id=clean_id,
+                committed=False,
+                pushed=False,
+                reason=f"No archive relocation changes to commit for {clean_id}.",
+            )
+        return ArchivePushResult(
+            spec_id=clean_id,
+            committed=True,
+            pushed=False,
+            commit_sha=commit_sha,
+            staged_paths=staged_paths,
+            reason=f"Committed archive for {clean_id} locally (no remote configured).",
+        )
+
     def archive_and_push_spec(
         self,
         spec_id: str,
@@ -2008,7 +1993,6 @@ class ControlPlaneSyncer:
                 if message and message.strip()
                 else f"chore(specs): archive {clean_id}"
             )
-
             if not self._has_remote():
                 local_store = FilesystemSpecStore(effective_specs_root, repo_root=self.control_root)
                 local_spec = local_store.get_spec(clean_id)
@@ -2036,80 +2020,13 @@ class ControlPlaneSyncer:
                 raise HandoffError(
                     f"Cannot archive {clean_id} remotely: unable to determine specs branch."
                 )
-
-            try:
-                rel_specs = effective_specs_root.relative_to(self.control_root).as_posix()
-            except ValueError as exc:
-                raise HandoffError(
-                    f"specs_root {effective_specs_root} is outside control_root {self.control_root}"
-                ) from exc
-
-            result = self._archive_in_ephemeral_worktree_locked(
+            return self._archive_remote_and_sync_locked(
                 clean_id,
-                rel_specs=rel_specs,
+                effective_specs_root=effective_specs_root,
                 target_branch=target_branch,
                 expected_spec_sha=expected_spec_sha,
                 commit_message=commit_message,
             )
-            # Best-effort fast-forward of live checkout ONLY when clean & on target_branch
-            if result.pushed:
-                with contextlib.suppress(HandoffError):
-                    self._sync_specs_branch_locked(branch=target_branch)
-            return result
-
-    def _commit_local_archive_locked(
-        self,
-        clean_id: str,
-        *,
-        effective_specs_root: Path,
-        commit_message: str,
-    ) -> ArchivePushResult:
-        pathspecs = self._collect_archive_pathspecs(clean_id, effective_specs_root)
-        if not pathspecs:
-            return ArchivePushResult(
-                spec_id=clean_id,
-                committed=False,
-                pushed=False,
-                reason=f"No active/archive paths found for {clean_id}.",
-            )
-
-        self._run_git(["add", "-A", "--", *pathspecs], check=True)
-        staged_proc = self._run_git(
-            ["diff", "--cached", "--no-renames", "--name-only", "-z", "--", *pathspecs],
-            check=True,
-        )
-        staged_paths = sorted(filter(None, staged_proc.stdout.split("\x00")))
-        if not staged_paths:
-            return ArchivePushResult(
-                spec_id=clean_id,
-                committed=False,
-                pushed=False,
-                reason=f"No archive relocation changes to commit for {clean_id}.",
-            )
-
-        self._run_git(
-            [
-                "-c",
-                f"user.name={self.author_name}",
-                "-c",
-                f"user.email={self.author_email}",
-                "commit",
-                "--only",
-                "-m",
-                commit_message,
-                "--",
-                *pathspecs,
-            ],
-            check=True,
-        )
-        return ArchivePushResult(
-            spec_id=clean_id,
-            committed=True,
-            pushed=False,
-            commit_sha=self._head_sha(),
-            staged_paths=staged_paths,
-            reason=f"Committed archive for {clean_id} locally (no remote configured).",
-        )
 
     def commit_and_push_archive(
         self,
@@ -2122,7 +2039,6 @@ class ControlPlaneSyncer:
         """Archive and push `spec_id` without ever mutating/rebasing a dirty live checkout."""
         with self._flock.acquire():
             clean_id = _validate_path_component(spec_id.upper(), field_name="spec_id")
-
             has_remote = self._has_remote()
             current_branch = self._current_branch()
             if self.branch is not None:
@@ -2151,30 +2067,17 @@ class ControlPlaneSyncer:
                 if message and message.strip()
                 else f"chore(specs): archive {clean_id}"
             )
-
             if not has_remote:
                 return self._commit_local_archive_locked(
                     clean_id,
                     effective_specs_root=effective_specs_root,
                     commit_message=commit_message,
                 )
-
             assert target_branch is not None
-            try:
-                rel_specs = effective_specs_root.relative_to(self.control_root).as_posix()
-            except ValueError as exc:
-                raise HandoffError(
-                    f"specs_root {effective_specs_root} is outside control_root {self.control_root}"
-                ) from exc
-
-            result = self._archive_in_ephemeral_worktree_locked(
+            return self._archive_remote_and_sync_locked(
                 clean_id,
-                rel_specs=rel_specs,
+                effective_specs_root=effective_specs_root,
                 target_branch=target_branch,
                 expected_spec_sha=expected_spec_sha,
                 commit_message=commit_message,
             )
-            if result.pushed:
-                with contextlib.suppress(HandoffError):
-                    self._sync_specs_branch_locked(branch=target_branch)
-            return result
