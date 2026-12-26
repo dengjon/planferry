@@ -105,9 +105,18 @@ def validate_state_file_target(target_path: Path, *, state_dir: Path | None = No
             cursor = cursor / part
             if cursor.is_symlink():
                 raise ValueError(f"Refusing to traverse symlink directory {cursor}")
-        with suppress(ValueError):
-            lex_cursor = raw_base
-            for part in raw.parent.relative_to(raw_base).parts:
+        lex_base = raw_base
+        try:
+            lex_rel: Path | None = raw.parent.relative_to(raw_base)
+        except ValueError:
+            try:
+                lex_rel = raw.parent.relative_to(base_dir)
+                lex_base = base_dir
+            except ValueError:
+                lex_rel = None
+        if lex_rel is not None:
+            lex_cursor = lex_base
+            for part in lex_rel.parts:
                 if part in {"", "."}:
                     continue
                 if part == "..":
@@ -137,15 +146,15 @@ def atomic_write_bytes_nofollow(
     sync_dir: bool = False,
 ) -> None:
     """Atomically write bytes via sibling temp file + `os.fsync` + 2-arg `os.replace`."""
+    safe_target = validate_state_file_target(target_path, state_dir=state_dir)
     if dir_mode is not None:
-        ensure_private_dir(target_path.parent, mode=dir_mode)
-        if target_path.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlinked state file: {target_path}")
-        safe_target = target_path
+        raw_parent = Path(target_path).expanduser().parent
+        if raw_parent.is_symlink():
+            raise ValueError(f"Refusing to use symlinked state directory: {raw_parent}")
+        ensure_private_dir(safe_target.parent, mode=dir_mode)
     else:
-        safe_target = validate_state_file_target(target_path, state_dir=state_dir)
         safe_target.parent.mkdir(parents=True, exist_ok=True)
-        safe_target = validate_state_file_target(target_path, state_dir=state_dir)
+    safe_target = validate_state_file_target(target_path, state_dir=state_dir)
 
     parent = safe_target.parent
     tmp_path = parent / f".{safe_target.name}.{secrets.token_hex(8)}.tmp"

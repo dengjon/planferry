@@ -1099,7 +1099,6 @@ class ConcurrentScheduler:
         project: ScheduledProject,
         spec: SpecContract,
         latest: RunRecord,
-        intent: ControlIntent,
         approver: str,
         worker_stop: _WorkerCancellationEvent,
         expected_run_id: str,
@@ -1116,15 +1115,15 @@ class ConcurrentScheduler:
             or live_pr.target_branch != spec.target_branch
             or live_pr.branch_name != latest.branch_name
         ):
-            reason = "Cannot approve PR: live PR unavailable or branches changed"
-            self._fail_intent(project, intent, reason)
-            raise _ApprovePrPrecheckError(reason)
+            raise _ApprovePrPrecheckError(
+                "Cannot approve PR: live PR unavailable or branches changed"
+            )
 
         live_sha = project.engine.runtime.resolve_live_pr_head_sha(latest.branch_name, live_pr)
         if live_sha != expected_head_sha:
-            reason = f"Stale head_sha {expected_head_sha!r}; live PR head is {live_sha!r}."
-            self._fail_intent(project, intent, reason)
-            raise _ApprovePrPrecheckError(reason)
+            raise _ApprovePrPrecheckError(
+                f"Stale head_sha {expected_head_sha!r}; live PR head is {live_sha!r}."
+            )
 
         approve = project.engine.approve_pr
         pins = {"expected_run_id": expected_run_id, "expected_head_sha": expected_head_sha}
@@ -1235,8 +1234,15 @@ class ConcurrentScheduler:
             finished: RunRecord | None = None
             try:
                 finished = entry.future.result()
-            except _ApprovePrPrecheckError:
-                pass
+            except _ApprovePrPrecheckError as exc:
+                if (
+                    entry.kind == "approve_pr"
+                    and entry.intent_id is not None
+                    and engine.store.complete_intent(
+                        entry.intent_id, status=ControlIntentStatus.FAILED, error=str(exc)
+                    )
+                ):
+                    self._intents_failed += 1
             except Exception as exc:
                 if getattr(exc, "preserve_worktree", False):
                     preserve_worktree = True
@@ -1603,7 +1609,6 @@ class ConcurrentScheduler:
             proj,
             spec,
             latest,
-            intent,
             approver,
             worker_stop,
             pinned_run,

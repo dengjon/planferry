@@ -30,6 +30,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
     StepKind,
+    StepOutcomeCode,
     StepStatus,
     SuggestionSeverity,
     TelemetryReport,
@@ -54,6 +55,13 @@ DEFAULT_GIT_TIMEOUT_SEC = 15.0
 
 _TRANSIENT_OUTCOME_CODES: frozenset[str] = frozenset(
     {
+        StepOutcomeCode.CODING_TIMEOUT.value,
+        StepOutcomeCode.CODING_INTERRUPTED.value,
+        StepOutcomeCode.REVIEW_TIMEOUT.value,
+        StepOutcomeCode.REVIEW_INTERRUPTED.value,
+        StepOutcomeCode.VERIFY_TRANSIENT_INFRA.value,
+        StepOutcomeCode.MERGE_CANCELLED.value,
+        StepOutcomeCode.INTERRUPTED_RECOVERY.value,
         "cancelled",
         "canceled",
         "interrupted",
@@ -275,14 +283,23 @@ def _step_outcome_code(step: TimelineStep) -> str:
     return text or "unknown"
 
 
-def _is_transient_interruption(run: RunRecord, failed_steps: Sequence[TimelineStep]) -> bool:
+def _is_transient_interruption(
+    run: RunRecord,
+    failed_steps: Sequence[TimelineStep],
+    *,
+    run_steps: Sequence[TimelineStep] = (),
+) -> bool:
     """Return True when an `ABORTED` run reflects structured transient codes or transport faults."""
     if run.phase != RunPhase.ABORTED:
         return False
-    return any(
+    if any(
         _step_outcome_code(step) in _TRANSIENT_OUTCOME_CODES
         or is_transient_runner_error(step.output_excerpt)
         for step in failed_steps
+    ):
+        return True
+    return not failed_steps and any(
+        step.kind == StepKind.RECOVERY and step.status == StepStatus.PASSED for step in run_steps
     )
 
 
@@ -976,18 +993,30 @@ def build_harness_evaluation_brief(
             )
             continue
 
-        if _is_transient_interruption(run, failed_steps):
+        if _is_transient_interruption(run, failed_steps, run_steps=run_steps):
             excluded_from_blockers.add(run.id)
             raw_reason = (
                 (last_failed.summary if last_failed is not None else "")
                 or run.status_reason
                 or "Transient runner interruption"
             )
+            inferred_code = (
+                _step_outcome_code(last_failed)
+                if last_failed is not None
+                else (
+                    StepOutcomeCode.INTERRUPTED_RECOVERY.value
+                    if any(
+                        step.kind == StepKind.RECOVERY and step.status == StepStatus.PASSED
+                        for step in run_steps
+                    )
+                    else "unknown"
+                )
+            )
             transient_interruptions.append(
                 TransientInterruptionSummary(
                     run_id=run.id,
                     spec_id=run.spec_id,
-                    outcome_code=_step_outcome_code(last_failed) if last_failed else "unknown",
+                    outcome_code=inferred_code,
                     failed_step_kind=last_failed.kind if last_failed else None,
                     reason_excerpt=_truncate_excerpt(raw_reason, max_excerpt_chars),
                     updated_at=run.updated_at,

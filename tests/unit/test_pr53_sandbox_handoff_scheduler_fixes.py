@@ -187,6 +187,7 @@ def test_approve_requires_live_match(fault: str) -> None:
     with ThreadPoolExecutor() as executor:
         expected_dispatched = 0 if fault == "unreviewed" else 1
         assert scheduler._drain_control_intents(executor, lambda _: None) == expected_dispatched
+    scheduler._reap_completed()
     assert engine.store.complete_intent.call_args.kwargs["status"] == ControlIntentStatus.FAILED
     engine.approve_pr.assert_not_called()
 

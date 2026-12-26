@@ -41,7 +41,9 @@ from forgecruise.ops.harness_brief import HarnessEvaluationBrief
 from forgecruise.projections import parse_iso_utc, redact_text
 from forgecruise.runners._protocol import (
     DEFAULT_REVIEW_TIMEOUT_SEC,
+    RunnerAvailabilityError,
     RunnerExecutionError,
+    RunnerTimeoutError,
     SubprocessFn,
     _export_runner_json_schema,
     extract_final_json_object,
@@ -365,6 +367,8 @@ class SubprocessHarnessEvaluator:
                             expected_key="summary",
                             error_label="valid EvaluationDecision JSON",
                         )
+            except RunnerExecutionError as exc:
+                raise _redact_runner_error(exc) from None
             finally:
                 with suppress(OSError):
                     os.chmod(ro_cwd, 0o700)
@@ -373,8 +377,24 @@ class SubprocessHarnessEvaluator:
             return EvaluationDecision.model_validate(parsed)
         except ValidationError as exc:
             raise RunnerExecutionError(
-                f"Evaluator output failed EvaluationDecision schema validation: {exc}"
-            ) from exc
+                f"Evaluator output failed EvaluationDecision schema validation: "
+                f"{redact_text(str(exc))}"
+            ) from None
+
+
+def _redact_runner_error(exc: RunnerExecutionError) -> RunnerExecutionError:
+    """Return a copy of `exc` with secret-bearing message and partial output redacted."""
+    msg = redact_text(str(exc))
+    if isinstance(exc, RunnerTimeoutError):
+        return RunnerTimeoutError(
+            msg,
+            timeout_sec=exc.timeout_sec,
+            elapsed_ms=exc.elapsed_ms,
+            partial_output=redact_text(exc.partial_output),
+        )
+    if isinstance(exc, RunnerAvailabilityError):
+        return type(exc)(msg, reason_code=exc.reason_code)
+    return type(exc)(msg)
 
 
 def _normalize_dedupe_key(text: str) -> str:

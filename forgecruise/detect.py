@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import configparser
 import json
 import os
@@ -35,7 +36,6 @@ _MAX_STATIC_READ_BYTES = 1024 * 1024
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MAKEFILE_TEST_TARGET_RE = re.compile(r"^test\s*:(?!=)", re.MULTILINE)
 _PTH_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)")
-_QUOTED_PATH_RE = re.compile(r"""['"]([^'"\r\n]+)['"]""")
 _PYTEST_DEP_RE = re.compile(r"^\s*pytest(?:[^A-Za-z0-9_-]|$)", re.IGNORECASE)
 _SENSITIVE_KEY_SUBSTRINGS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")
 
@@ -699,28 +699,107 @@ def _is_path_inside(target: Path, parent: Path) -> bool:
     return rt == rp or rt.is_relative_to(rp)
 
 
+def _pyproject_uses_src_layout(parsed: dict[str, Any]) -> bool:
+    tool = parsed.get("tool")
+    if not isinstance(tool, dict):
+        return False
+    setuptools_cfg = tool.get("setuptools")
+    if isinstance(setuptools_cfg, dict):
+        pkg_dir = setuptools_cfg.get("package-dir")
+        if isinstance(pkg_dir, dict) and any(
+            str(v).strip().strip("/") == "src" for v in pkg_dir.values()
+        ):
+            return True
+        pkgs = setuptools_cfg.get("packages")
+        find_cfg = pkgs.get("find") if isinstance(pkgs, dict) else None
+        where = find_cfg.get("where") if isinstance(find_cfg, dict) else None
+        if isinstance(where, list) and any(str(i).strip().strip("/") == "src" for i in where):
+            return True
+    poetry_cfg = tool.get("poetry")
+    if isinstance(poetry_cfg, dict):
+        pkgs = poetry_cfg.get("packages")
+        if isinstance(pkgs, list) and any(
+            isinstance(i, dict) and str(i.get("from", "")).strip().strip("/") == "src" for i in pkgs
+        ):
+            return True
+    hatch_cfg = tool.get("hatch")
+    build_cfg = hatch_cfg.get("build") if isinstance(hatch_cfg, dict) else None
+    targets = build_cfg.get("targets") if isinstance(build_cfg, dict) else None
+    if isinstance(targets, dict):
+        for tv in targets.values():
+            packages = tv.get("packages") if isinstance(tv, dict) else None
+            if isinstance(packages, list) and any(
+                str(p).strip().startswith("src/") for p in packages
+            ):
+                return True
+    return False
+
+
 def _has_python_src_layout(base_dir: Path) -> bool:
     src_dir = base_dir / "src"
     if not src_dir.is_dir() or src_dir.is_symlink():
         return False
+    pyproject_text = _read_bounded_text(base_dir / "pyproject.toml", repo_root=base_dir)
+    if pyproject_text is not None:
+        try:
+            parsed = tomllib.loads(pyproject_text)
+        except tomllib.TOMLDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict) and _pyproject_uses_src_layout(parsed):
+            return True
     try:
-        for child in src_dir.iterdir():
-            if child.name.startswith(".") or child.is_symlink():
-                continue
-            if (child.is_file() and child.suffix == ".py") or (
-                child.is_dir()
-                and (
-                    (child / "__init__.py").is_file()
-                    or any(
-                        s.is_file() and not s.is_symlink() and s.suffix == ".py"
-                        for s in child.iterdir()
-                    )
-                )
-            ):
-                return True
+        children = list(src_dir.iterdir())
     except OSError:
         return False
+    for child in children:
+        if child.name.startswith(".") or child.is_symlink():
+            continue
+        if child.is_file() and child.suffix == ".py":
+            return True
+        if child.is_dir():
+            if (child / "__init__.py").is_file():
+                return True
+            try:
+                if any(
+                    s.is_file() and not s.is_symlink() and s.suffix == ".py"
+                    for s in child.iterdir()
+                ):
+                    return True
+            except OSError:
+                continue
     return False
+
+
+def _extract_finder_mapping_paths(finder_file: Path) -> list[Path]:
+    """Statically extract `MAPPING`/`NAMESPACES` string paths from a PEP 660 finder module."""
+    source = _read_text_safe(finder_file)
+    if not source:
+        return []
+    try:
+        tree = ast.parse(source, filename=str(finder_file))
+    except SyntaxError:
+        return []
+    paths: list[Path] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value: ast.expr | None = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+            value = node.value
+        else:
+            continue
+        if value is None or not any(n in {"MAPPING", "NAMESPACES"} for n in names):
+            continue
+        try:
+            literal = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(literal, dict):
+            for val in literal.values():
+                items = [val] if isinstance(val, str) else (val if isinstance(val, list) else [])
+                paths.extend(Path(s.strip()) for s in items if isinstance(s, str) and s.strip())
+    return paths
 
 
 def _read_text_safe(path: Path) -> str:
@@ -768,7 +847,6 @@ def check_python_import_shadowing(
     warnings: list[str] = []
     resolved_repo = repo_root.expanduser().resolve()
     resolved_wt = worktree_path.expanduser().resolve() if worktree_path is not None else None
-    repo_str = str(resolved_repo)
 
     if _has_python_src_layout(resolved_repo) or (
         resolved_wt is not None and _has_python_src_layout(resolved_wt)
@@ -826,11 +904,13 @@ def check_python_import_shadowing(
                     continue
                 if line.startswith(("import ", "import\t")):
                     if match := _PTH_IMPORT_RE.match(line):
-                        finder_text = _read_text_safe(sp / f"{match.group(1)}.py")
-                        if repo_str in finder_text:
-                            for qm in _QUOTED_PATH_RE.finditer(finder_text):
-                                if repo_str in (cand := qm.group(1).strip()):
-                                    _record(pth.name, resolved_venv, Path(cand), "Editable `.pth`")
+                        for mapped in _extract_finder_mapping_paths(sp / f"{match.group(1)}.py"):
+                            _record(
+                                pth.name,
+                                resolved_venv,
+                                mapped if mapped.is_absolute() else sp / mapped,
+                                "Editable `.pth`",
+                            )
                     continue
                 t = Path(line)
                 _record(
@@ -918,7 +998,7 @@ def _resolve_git_branch_state(
         git_bin, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd=repo_root
     )
     head_sha = head.stdout.strip() or None if head.returncode == 0 else None
-    current_branch = sym.stdout.strip() if sym.returncode == 0 else None
+    current_branch = sym.stdout.strip() or None if sym.returncode == 0 else None
 
     if head_sha is None:
         base_branch = cleaned_branch or current_branch
@@ -945,11 +1025,7 @@ def _resolve_git_branch_state(
 
     base_branch = cleaned_branch or current_branch
     assert base_branch is not None
-    base_sha = (
-        head_sha
-        if (cleaned_branch is None and current_branch is not None)
-        else _resolve_local_branch_sha(git_bin, repo_root, base_branch)
-    )
+    base_sha = _resolve_local_branch_sha(git_bin, repo_root, base_branch)
     if base_sha is None:
         prefix = "Detached HEAD: local branch" if current_branch is None else "Local branch"
         return (
