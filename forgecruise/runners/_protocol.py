@@ -1243,9 +1243,7 @@ def _format_boundary_signals_section(
         boundary_check.verification_control_files or boundary_check.modified_or_deleted_test_files
     )
     scope_active = bool(
-        boundary_check.advisory_outside_allowed
-        or boundary_check.dot_typo_roots
-        or boundary_check.diff_stats.exceeds_budget
+        boundary_check.advisory_outside_allowed or boundary_check.diff_stats.exceeds_budget
     )
     if not test_integrity_active and not scope_active:
         return ""
@@ -1275,9 +1273,6 @@ def _format_boundary_signals_section(
         if boundary_check.advisory_outside_allowed:
             outside_str = ", ".join(map(_prompt_path, boundary_check.advisory_outside_allowed))
             lines.append(f"- Advisory files outside `allowed_paths`: `{outside_str}`")
-        if boundary_check.dot_typo_roots:
-            typos_str = ", ".join(map(_prompt_path, boundary_check.dot_typo_roots))
-            lines.append(f"- Suspected dot-omission typo root directories: `{typos_str}`")
         if boundary_check.diff_stats.exceeds_budget:
             stats = boundary_check.diff_stats
             total_lines = stats.insertions + stats.deletions
@@ -1290,10 +1285,8 @@ def _format_boundary_signals_section(
             )
         lines.append(
             '- Semantic Scope Audit (`category: "scope_drift"`): Allow legitimate cross-file '
-            "adaptations required by the Spec contract. Flag unrelated drive-by refactors, "
-            "gratuitous out-of-scope edits, or dot-omission typo directories (e.g., "
-            "`github/workflows/ci.yml` instead of `.github/...`) as `major` `scope_drift` "
-            "findings for Auto-Fix cleanup."
+            "adaptations required by the Spec contract. Flag unrelated drive-by refactors or "
+            "gratuitous out-of-scope edits as `major` `scope_drift` findings for Auto-Fix cleanup."
         )
 
     return "\n".join(lines)

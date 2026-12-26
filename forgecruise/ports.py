@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from forgecruise.models import (
     ApprovedPathBlob,
     BoundaryApprovalGrant,
-    ChangedFileStatus,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
@@ -133,14 +132,6 @@ class WorkspaceSandbox(Protocol):
         expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against `allowed_paths`, `protected_paths`, and boundary policy."""
-
-    def detect_dot_typo_roots(
-        self,
-        worktree_path: Path,
-        base_sha: str,
-        file_statuses: list[ChangedFileStatus],
-    ) -> list[str]:
-        """Flag newly introduced undotted counterparts of tracked dotted top-level roots."""
 
     def snapshot_path_blobs(
         self,

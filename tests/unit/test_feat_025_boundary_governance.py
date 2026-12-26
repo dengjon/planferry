@@ -63,7 +63,6 @@ from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import LATEST_SCHEMA_VERSION, RuntimeStore
 from forgecruise.workspace import (
     GitWorktreeSandbox,
-    detect_dot_typo_roots,
     evaluate_path_boundaries,
     paths_may_overlap,
     snapshot_path_blobs,
@@ -648,11 +647,11 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
 
 
 # ---------------------------------------------------------------------------
-# 5. Razor-Sharp Dot-Typo Root Detection & Diff Budget Stats
+# 5. Diff Budget Stats & Legacy PathBoundaryCheck Compatibility
 # ---------------------------------------------------------------------------
 
 
-def test_detect_dot_typo_roots_and_diff_budget_stats(temp_repo: Path) -> None:
+def test_diff_budget_stats_and_legacy_dot_typo_roots_compat(temp_repo: Path) -> None:
     # Commit tracked `.github/`, `.forgecruise/`, and pre-existing `forgecruise/`
     (temp_repo / ".github" / "workflows").mkdir(parents=True)
     (temp_repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
@@ -674,47 +673,48 @@ def test_detect_dot_typo_roots_and_diff_budget_stats(temp_repo: Path) -> None:
     )
     spec = SpecContract(
         id="FEAT-252",
-        slug="dot-typo",
-        title="Verify dot typo detection and diff budget",
+        slug="diff-budget",
+        title="Verify diff budget telemetry without dot_typo_roots",
         kind=SpecKind.FEAT,
         allowed_paths=["forgecruise/", "app/"],
     )
 
-    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-252-dot-typo", "main")
+    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-252-diff-budget", "main")
     try:
-        # Untracked `.vscode/` is NOT tracked at base_sha -> `vscode/` must NOT be flagged
         (wt / ".vscode").mkdir()
         (wt / ".vscode" / "settings.json").write_text("{}\n", encoding="utf-8")
         (wt / "vscode").mkdir()
         (wt / "vscode" / "ext.json").write_text("{}\n", encoding="utf-8")
 
-        # Pre-existing `forgecruise/` has tracked `.forgecruise/` -> must NOT be flagged
         (wt / "forgecruise" / "new_mod.py").write_text(
             "".join(f"X_{idx} = {idx}\n" for idx in range(55)),
             encoding="utf-8",
         )
 
-        # Newly introduced `github/workflows/ci.yml` when `.github/` is tracked -> MUST be flagged!
+        # Legitimate `github/` directory alongside tracked `.github/` is NOT blocked or flagged
         (wt / "github" / "workflows").mkdir(parents=True)
         (wt / "github" / "workflows" / "ci.yml").write_text(
-            "name: typo\non: push\njobs:\n  a: {}\n", encoding="utf-8"
+            "name: client\non: push\njobs:\n  a: {}\n", encoding="utf-8"
         )
         # Untracked binary file counted as binary without decoding error
         (wt / "app" / "blob.bin").write_bytes(b"\x00\x01\x02binary\x00data")
 
-        statuses = [
-            ChangedFileStatus(path="github/workflows/ci.yml", change_kind=FileChangeKind.ADDED),
-            ChangedFileStatus(path="forgecruise/new_mod.py", change_kind=FileChangeKind.ADDED),
-            ChangedFileStatus(path="vscode/ext.json", change_kind=FileChangeKind.ADDED),
-        ]
-        assert detect_dot_typo_roots(wt, base_sha, statuses) == ["github/"]
-
         check = sandbox.check_path_boundaries(wt, base_sha, spec)
-        assert check.dot_typo_roots == ["github/"]
+        assert not hasattr(check, "dot_typo_roots")
+        assert "dot_typo_roots" not in PathBoundaryCheck.model_fields
         assert check.diff_stats.files_changed >= 4
         assert check.diff_stats.insertions >= 59
         assert check.diff_stats.binary_files == 1
         assert check.diff_stats.exceeds_budget is True
+
+        # Legacy persisted SQLite boundary_check_json payloads containing `dot_typo_roots`
+        # still deserialize cleanly without dropping boundary evidence.
+        legacy_payload = check.model_dump()
+        legacy_payload["dot_typo_roots"] = ["github/"]
+        restored = PathBoundaryCheck.model_validate(legacy_payload)
+        assert restored.passed == check.passed
+        assert restored.diff_stats == check.diff_stats
+        assert not hasattr(restored, "dot_typo_roots")
     finally:
         sandbox.cleanup_worktree(wt)
 

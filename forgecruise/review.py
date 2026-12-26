@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 from forgecruise.config import BoundaryPolicyConfig, ReviewPolicyConfig
 from forgecruise.models import (
-    AllowedPathsMode,
     ChangedFileStatus,
     DiffManifestEntry,
     EffectiveRunnerIdentity,
@@ -48,7 +47,7 @@ from forgecruise.runners._protocol import (
 )
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import (
-    match_repo_path_rule,
+    evaluate_path_boundaries,
     resolve_subprocess_stop_event,
 )
 
@@ -556,117 +555,6 @@ def _format_untouched_file_context(
             out_parts.append(entry)
             used += entry_b
     return "".join(out_parts)
-
-
-def _build_delta_boundary_check(
-    *,
-    spec: SpecContract,
-    delta_manifest: Sequence[DiffManifestEntry] | None,
-    delta_changed_files: Sequence[str],
-    cumulative_boundary: PathBoundaryCheck | None,
-    boundary_policy: BoundaryPolicyConfig,
-    test_integrity_mode: TestIntegrityMode,
-) -> PathBoundaryCheck | None:
-    """Build Round >= 1 boundary signals combining `--no-renames -z` delta statuses + globals.
-
-    Crucially classifies tests newly added in Round 0 and modified/deleted in Round 1+ as
-    `modified_or_deleted_test_files` for that round's follow-up review audit.
-    """
-    if cumulative_boundary is None and not delta_manifest and not delta_changed_files:
-        return None
-
-    status_by_path: dict[str, FileChangeKind] = {}
-    if delta_manifest:
-        for entry in delta_manifest:
-            norm = _normalize_rel_path(entry.path)
-            if not norm:
-                continue
-            code = entry.change_kind[:1].upper()
-            if code == "A":
-                kind = FileChangeKind.ADDED
-            elif code == "D":
-                kind = FileChangeKind.DELETED
-            else:
-                kind = FileChangeKind.MODIFIED
-            status_by_path[norm] = kind
-    for raw in delta_changed_files:
-        norm = _normalize_rel_path(raw)
-        if norm and norm not in status_by_path:
-            status_by_path[norm] = FileChangeKind.MODIFIED
-
-    delta_paths = sorted(status_by_path)
-    delta_statuses = [
-        ChangedFileStatus(path=path, change_kind=status_by_path[path]) for path in delta_paths
-    ]
-
-    verif_controls: set[str] = set()
-    mod_del_tests: set[str] = set()
-    added_tests: set[str] = set()
-    advisory_outside: set[str] = set()
-
-    if test_integrity_mode != TestIntegrityMode.OFF:
-        if cumulative_boundary is not None:
-            verif_controls.update(cumulative_boundary.verification_control_files)
-            delta_set = set(delta_paths)
-            for item in cumulative_boundary.modified_or_deleted_test_files:
-                norm_item = _normalize_rel_path(item)
-                if norm_item and norm_item in delta_set:
-                    mod_del_tests.add(norm_item)
-
-        for path, kind in status_by_path.items():
-            is_verif = any(
-                match_repo_path_rule(path, rule, case_insensitive=True)
-                for rule in boundary_policy.verification_control_paths
-            )
-            if is_verif:
-                verif_controls.add(path)
-                continue
-            is_test = any(
-                match_repo_path_rule(path, rule, case_insensitive=True)
-                for rule in boundary_policy.test_paths
-            )
-            if is_test:
-                if kind == FileChangeKind.ADDED:
-                    added_tests.add(path)
-                else:
-                    mod_del_tests.add(path)
-
-    cum_evaluated: set[str] = set()
-    if cumulative_boundary is not None:
-        for item in cumulative_boundary.changed_files:
-            norm_item = _normalize_rel_path(item)
-            if norm_item:
-                cum_evaluated.add(norm_item)
-        delta_set = set(delta_paths)
-        for item in cumulative_boundary.advisory_outside_allowed:
-            norm_item = _normalize_rel_path(item)
-            if norm_item and norm_item in delta_set:
-                advisory_outside.add(norm_item)
-
-    if spec.allowed_paths and boundary_policy.allowed_paths_mode == AllowedPathsMode.ADVISORY:
-        for path in delta_paths:
-            if path in cum_evaluated:
-                continue
-            in_allowed = any(match_repo_path_rule(path, rule) for rule in spec.allowed_paths)
-            in_auth = any(
-                match_repo_path_rule(path, rule) for rule in spec.authorized_protected_paths
-            )
-            if not (in_allowed or in_auth):
-                advisory_outside.add(path)
-
-    base = cumulative_boundary or PathBoundaryCheck(passed=True)
-    return base.model_copy(
-        update={
-            "changed_files": delta_paths or list(base.changed_files),
-            "file_statuses": delta_statuses,
-            "advisory_outside_allowed": sorted(advisory_outside),
-            "added_test_files": sorted(added_tests),
-            "modified_or_deleted_test_files": sorted(mod_del_tests),
-            "verification_control_files": sorted(verif_controls),
-            "dot_typo_roots": list(base.dot_typo_roots),
-            "diff_stats": base.diff_stats,
-        }
-    )
 
 
 def _extract_skeptic_context_for_findings(
@@ -1993,46 +1881,95 @@ class ReviewOrchestrator:
         prev_head_sha: str | None,
         boundary_check: PathBoundaryCheck | None,
         test_integrity_mode: TestIntegrityMode,
+        delta_manifest: Sequence[DiffManifestEntry] | None = None,
+        delta_changed_files: Sequence[str] = (),
     ) -> tuple[PathBoundaryCheck | None, list[DiffManifestEntry]]:
-        """Merge `prev_head_sha..head_sha` test-weakening signals into full-scope evidence."""
+        """Merge `prev_head_sha..head_sha` test-weakening signals into whole-candidate evidence."""
         delta = (
-            self._resolve_pinned_manifest(
-                worktree_path=worktree_path, from_sha=prev_head_sha, to_sha=head_sha
-            )
-            if prev_head_sha
-            else []
-        )
-        evidence = boundary_check
-        if delta:
-            incremental = _build_delta_boundary_check(
-                spec=spec,
-                delta_manifest=delta,
-                delta_changed_files=[],
-                cumulative_boundary=boundary_check,
-                boundary_policy=self._resolve_boundary_policy(),
-                test_integrity_mode=test_integrity_mode,
-            )
-            assert incremental is not None
-            # Full-scope reviews must also cover tests added earlier and then weakened/removed.
-            if evidence is None:
-                evidence = incremental
-            else:
-                evidence = evidence.model_copy(
-                    update={
-                        "modified_or_deleted_test_files": sorted(
-                            set(evidence.modified_or_deleted_test_files)
-                            | set(incremental.modified_or_deleted_test_files)
-                        ),
-                        "verification_control_files": sorted(
-                            set(evidence.verification_control_files)
-                            | set(incremental.verification_control_files)
-                        ),
-                        "advisory_outside_allowed": sorted(
-                            set(evidence.advisory_outside_allowed)
-                            | set(incremental.advisory_outside_allowed)
-                        ),
-                    }
+            list(delta_manifest)
+            if delta_manifest is not None
+            else (
+                self._resolve_pinned_manifest(
+                    worktree_path=worktree_path, from_sha=prev_head_sha, to_sha=head_sha
                 )
+                if prev_head_sha
+                else []
+            )
+        )
+        status_by_path: dict[str, FileChangeKind] = {}
+        for entry in delta:
+            norm = _normalize_rel_path(entry.path)
+            if not norm:
+                continue
+            code = entry.change_kind[:1].upper()
+            status_by_path[norm] = (
+                FileChangeKind.ADDED
+                if code == "A"
+                else FileChangeKind.DELETED
+                if code == "D"
+                else FileChangeKind.MODIFIED
+            )
+        for raw in delta_changed_files:
+            norm = _normalize_rel_path(raw)
+            if norm and norm not in status_by_path:
+                status_by_path[norm] = FileChangeKind.MODIFIED
+        if not status_by_path:
+            return boundary_check, delta
+
+        delta_paths = sorted(status_by_path)
+        policy = self._resolve_boundary_policy().model_copy(
+            update={"test_integrity_mode": test_integrity_mode}
+        )
+        incremental = evaluate_path_boundaries(
+            changed_files=delta_paths,
+            protected_paths=[],
+            allowed_paths=spec.allowed_paths,
+            authorized_protected_paths=spec.authorized_protected_paths,
+            file_statuses=[
+                ChangedFileStatus(path=path, change_kind=status_by_path[path])
+                for path in delta_paths
+            ],
+            boundary_policy=policy,
+        )
+        if boundary_check is None:
+            return (
+                PathBoundaryCheck(
+                    passed=True,
+                    changed_files=incremental.changed_files,
+                    file_statuses=incremental.file_statuses,
+                    advisory_outside_allowed=incremental.advisory_outside_allowed,
+                    added_test_files=incremental.added_test_files,
+                    modified_or_deleted_test_files=incremental.modified_or_deleted_test_files,
+                    verification_control_files=incremental.verification_control_files,
+                ),
+                delta,
+            )
+
+        # Preserve whole-candidate boundary evidence while surfacing tests added in an earlier
+        # round and weakened/deleted in this round, without re-flagging granted paths.
+        cum_evaluated = {
+            norm
+            for item in boundary_check.changed_files
+            if (norm := _normalize_rel_path(item)) is not None
+        }
+        new_advisory = [
+            path for path in incremental.advisory_outside_allowed if path not in cum_evaluated
+        ]
+        evidence = boundary_check.model_copy(
+            update={
+                "modified_or_deleted_test_files": sorted(
+                    set(boundary_check.modified_or_deleted_test_files)
+                    | set(incremental.modified_or_deleted_test_files)
+                ),
+                "verification_control_files": sorted(
+                    set(boundary_check.verification_control_files)
+                    | set(incremental.verification_control_files)
+                ),
+                "advisory_outside_allowed": sorted(
+                    set(boundary_check.advisory_outside_allowed) | set(new_advisory)
+                ),
+            }
+        )
         return evidence, delta
 
     def council_invoker(
@@ -3612,13 +3549,15 @@ class ReviewOrchestrator:
         )
         full_delta_manifest: list[DiffManifestEntry] = []
         if use_delta:
-            effective_boundary = _build_delta_boundary_check(
+            effective_boundary, _ = self._merge_incremental_boundary_evidence(
                 spec=spec,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                prev_head_sha=prev_head_sha,
+                boundary_check=boundary_check,
+                test_integrity_mode=effective_test_integrity_mode,
                 delta_manifest=pinned_manifest,
                 delta_changed_files=effective_delta_files or delta_changed_files,
-                cumulative_boundary=boundary_check,
-                boundary_policy=self._resolve_boundary_policy(),
-                test_integrity_mode=effective_test_integrity_mode,
             )
         elif not use_blocking_council and prev_head_sha:
             effective_boundary, full_delta_manifest = self._merge_incremental_boundary_evidence(

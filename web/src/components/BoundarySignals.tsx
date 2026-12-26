@@ -372,7 +372,6 @@ export function BoundaryIntegrityTelemetry({
   const modifiedTests = check?.modified_or_deleted_test_files ?? [];
   const addedTests = check?.added_test_files ?? [];
   const advisoryOutside = check?.advisory_outside_allowed ?? [];
-  const dotTypoRoots = check?.dot_typo_roots ?? [];
   const nonwaivableReasons = check?.nonwaivable_reasons ?? [];
   const diffStats = check?.diff_stats ?? null;
   const audited = Boolean(check?.audited_by_review);
@@ -390,7 +389,6 @@ export function BoundaryIntegrityTelemetry({
     verificationControl.length > 0 ||
     modifiedTests.length > 0 ||
     advisoryOutside.length > 0 ||
-    dotTypoRoots.length > 0 ||
     Boolean(diffStats?.exceeds_budget);
 
   const hasAnyContent =
@@ -430,12 +428,6 @@ export function BoundaryIntegrityTelemetry({
       label: "Advisory outside allowed",
       paths: advisoryOutside,
       detectedTone: "fc-pill-amber",
-    },
-    {
-      key: "dot_typo_roots",
-      label: "Dot-typo roots",
-      paths: dotTypoRoots,
-      detectedTone: "fc-pill-rose",
     },
   ].filter((group) => group.paths.length > 0);
 
